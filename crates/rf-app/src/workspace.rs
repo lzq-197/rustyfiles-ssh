@@ -1072,6 +1072,10 @@ pub struct Workspace {
     single_pane_once: bool,
     /// `addons::CHANGES` when `hd_installed` was looked at.
     hd_seen: u64,
+    /// 二次开发: the saved SSH servers, drawn in the sidebar's "Cloud and Linux" group (an `sftp://` tab each).
+    ssh_servers: Vec<crate::ssh_servers::Server>,
+    /// `ssh_servers::CHANGES` when `ssh_servers` was read: a server saved in the SSH window is a row on the next frame.
+    ssh_seen: u64,
     last_session: Vec<String>,
     _bulk_sub: Option<Subscription>,
     _palette_sub: Option<Subscription>,
@@ -1301,6 +1305,28 @@ pub fn show_settings(cx: &mut App) -> bool {
         }
     }
     crate::open_main_window_made(Some(Location::Settings), None, None, cx)
+}
+
+/// Opens `loc` in a new tab of an already open main window (opening a window only when none is open),
+/// so a companion window like SSH Servers is not buried under a fresh window on every click.
+pub(crate) fn open_location_in_existing_window(loc: Location, cx: &mut App) {
+    let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
+    for (handle, ws) in list.into_iter().rev() {
+        let Some(ws) = ws.upgrade() else { continue };
+        if ws.read(cx).picker.is_some() {
+            continue;
+        }
+        let opened = handle
+            .update(cx, |_, window, cx| {
+                ws.update(cx, |w, cx| w.open_tab(loc.clone(), window, cx));
+                come_to_front(window);
+            })
+            .is_ok();
+        if opened {
+            return;
+        }
+    }
+    crate::open_main_window_in_front_at(Some(loc), None, cx);
 }
 
 /// Brings a main window to the front for a request that came from another program (the Dock's "Dock settings"). This program is not the
@@ -3216,6 +3242,8 @@ impl Workspace {
             hd_installed: crate::addons::installed(crate::hyperdownload::ID).is_some(),
             single_pane_once: false,
             hd_seen: crate::addons::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
+            ssh_servers: crate::ssh_servers::saved(),
+            ssh_seen: crate::ssh_servers::CHANGES.load(std::sync::atomic::Ordering::Relaxed),
             last_session: Vec::new(),
             _bulk_sub: None,
             _palette_sub: None,
@@ -8208,6 +8236,7 @@ impl Workspace {
                 }
             }));
 
+        let sftp_terminal_path = loc.path().filter(|p| rf_win::sftp::is_sftp(p)).map(|p| p.to_path_buf());
         let nav_px = chrome.nav_button_px;
         h_flex()
             .w_full()
@@ -8232,6 +8261,30 @@ impl Workspace {
             .child(self.nav_button("up", L::ArrowUp, nav_px, can_up, p, cx, |this, window, cx| this.nav_history(window, cx, |v, cx| v.up(cx))))
             .child(self.nav_button("refresh", L::RotateCw, nav_px, true, p, cx, |this, _, cx| this.with_tab(cx, |v, cx| v.refresh(cx))))
             .child(omnibar)
+            .when(sftp_terminal_path.is_some(), |d| {
+                let target_path = sftp_terminal_path.clone().unwrap_or_default();
+                d.child(
+                    div()
+                        .id("sftp-terminal-btn")
+                        .role(Role::Button)
+                        .aria_label("打开远程 Linux 命令窗口")
+                        .tooltip(move |_, cx| rf_ui::tooltip::label("远程 Linux 命令窗口（Ctrl+Alt+S）", cx))
+                        .h(px(nav_px))
+                        .px_2()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .rounded(theme::RADIUS_SM)
+                        .text_color(p.accent)
+                        .hover(|s| s.bg(p.hover))
+                        .active(|s| s.bg(p.pressed))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| crate::ssh_servers::open_for_path(&target_path, cx))
+                        .child(Icon::new(L::Terminal).size(icon::MD))
+                        .when(!chrome.compact, |d| d.child(div().text_xs().child("终端"))),
+                )
+            })
             .child(crate::status_center::render_button(&self.ops, p, cx))
             // Settings as a button of its own (in place of the sidebar's row, when asked for): beside the Status Center, in the row
             // that every page has. On the command bar it was gone wherever the bar is not drawn (Home, the Recycle Bin, Settings
@@ -9910,6 +9963,12 @@ impl Workspace {
             self.hd_seen = changes;
             self.hd_installed = crate::addons::installed(crate::hyperdownload::ID).is_some();
         }
+        // (二次开发: a server saved or deleted in the SSH window is a row here on the next frame, without reading the file each frame)
+        let ssh_changes = crate::ssh_servers::CHANGES.load(std::sync::atomic::Ordering::Relaxed);
+        if ssh_changes != self.ssh_seen {
+            self.ssh_seen = ssh_changes;
+            self.ssh_servers = crate::ssh_servers::saved();
+        }
         let cur = self.active_tab().read(cx).location().clone();
         let places = self.places.read(cx);
         let pinned = places.pinned.clone();
@@ -10457,7 +10516,8 @@ impl Workspace {
         let has_accounts = accounts != crate::hyperdrive::Accounts::Hidden;
         #[cfg(not(windows))]
         let has_accounts = false;
-        if (!cloud.is_empty() || has_accounts) && shown("cloud") {
+        // (二次开发: the heading stays even with nothing found, since its last row is where a remote server is added)
+        if shown("cloud") {
             col = col.child(self.sidebar_fold(header(t!("Bulut ve Linux")), t!("Bulut ve Linux"), "cloud", folded("cloud"), rail, p, cx));
         }
         if shown("cloud") && !folded("cloud") {
@@ -10486,6 +10546,54 @@ impl Workspace {
                 let row_h = sidebar_row_height(if metrics && !rail { 32. } else if explorer_look || rail { 36. } else { 32. }, compact, medium, extra_compact);
                 col = col.children(self.cloud_accounts(accounts, p, row_h, cx));
             }
+            // 二次开发: saved SSH servers — clicking a row opens the FinalShell-style session window (terminal + SFTP files + monitor).
+            let ssh = self.ssh_servers.clone();
+            let ssh_row_h = sidebar_row_height(if metrics && !rail { 32. } else if explorer_look || rail { 36. } else { 32. }, compact, medium, extra_compact);
+            for (i, s) in ssh.iter().enumerate() {
+                let title = s.title();
+                col = col.child(
+                    h_flex()
+                        .id(("sb-ssh", i))
+                        .role(Role::Button)
+                        .aria_label(title.clone())
+                        .tooltip(move |_, cx| rf_ui::tooltip::label("连接 SSH：打开终端 + 文件管理 + 监控", cx))
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .min_h(px(ssh_row_h))
+                        .rounded(theme::RADIUS_SM)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(p.hover))
+                        .on_click(move |_, _, cx| crate::ssh_servers::connect_saved(i, cx))
+                        .child(Icon::new(L::Server).size(px(16.)).text_color(p.accent))
+                        .when(!rail, |d| {
+                            d.child(div().flex_1().min_w_0().text_size(px(13.)).text_color(p.text).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                                .child(Icon::new(L::Terminal).size(px(13.)).text_color(p.text_tertiary))
+                        }),
+                );
+            }
+            // and the row that makes one: the SSH window (sessions, their files, and the commands run on them)
+            let ssh_add = "添加远程服务器…";
+            let ssh_row_h = sidebar_row_height(if metrics && !rail { 32. } else if explorer_look || rail { 36. } else { 32. }, compact, medium, extra_compact);
+            col = col.child(
+                h_flex()
+                    .id("sb-ssh-add")
+                    .role(Role::Button)
+                    .aria_label(ssh_add)
+                    .tooltip(move |_, cx| rf_ui::tooltip::text(ssh_add, cx))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .min_h(px(ssh_row_h))
+                    .rounded(theme::RADIUS_SM)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(p.hover))
+                    .on_click(|_, _, cx| crate::ssh_servers::open_window(cx))
+                    .child(Icon::new(L::Plus).size(px(16.)).text_color(p.accent))
+                    .when(!rail, |d| d.child(div().text_size(px(13.)).text_color(p.text_secondary).child(ssh_add))),
+            );
         }
         let libraries = self.places.read(cx).libraries.clone();
         // Libraries duplicate the pinned folders: off unless turned on in Settings
@@ -13710,6 +13818,8 @@ impl Render for Workspace {
                 let owner = Self::hwnd(window).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::map_drive_dialog(owner));
             }))
+            // (二次开发: SSH 服务器窗口)
+            .on_action(cx.listener(|_, _: &OpenSshServers, _, cx| crate::ssh_servers::open_window(cx)))
             .on_action(cx.listener(|_, _: &DisconnectNetworkDrive, window, _| {
                 let owner = Self::hwnd(window).unwrap_or(0);
                 std::thread::spawn(move || rf_win::network::disconnect_drive_dialog(owner));

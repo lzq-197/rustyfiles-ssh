@@ -42,6 +42,8 @@ mod background;
 mod cut_marks;
 pub mod bench;
 mod bench_view;
+// (二次开发: SSH 服务器, FinalShell 风格的会话管理 + 运维命令)
+mod ssh_servers;
 #[cfg(windows)]
 mod fast_start;
 mod brand;

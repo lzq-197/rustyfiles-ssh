@@ -155,6 +155,8 @@ gpui::actions!(
         SortSizeLargestFirst,
         SortSizeSmallestFirst,
         ToggleFilter,
+        /// 二次开发新增：打开「SSH 服务器」窗口（会话管理 + 服务器文件 + 运维命令）。
+        OpenSshServers,
     ]
 );
 
@@ -426,6 +428,8 @@ fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-k", DuplicateTab, None),
         KeyBinding::new("ctrl-alt-c", CopyPathQuoted, f),
         KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
+        // (二次开发: SSH 服务器窗口)
+        KeyBinding::new("ctrl-alt-s", OpenSshServers, None),
         KeyBinding::new("ctrl-shift-d", ToggleDualPane, None),
         KeyBinding::new("shift-f2", ComparePanes, None),
         KeyBinding::new("alt-f1", DrivePickerLeft, None),

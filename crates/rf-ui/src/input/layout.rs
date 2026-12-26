@@ -21,11 +21,11 @@ struct Metrics {
 }
 
 impl Metrics {
-    fn read(window: &Window, cx: &App, empty: bool) -> Self {
+    fn read(window: &Window, _cx: &App, empty: bool) -> Self {
         let style = window.text_style();
         Self {
             font: style.font(), em: style.font_size.to_pixels(window.rem_size()), line: window.line_height(),
-            color: if empty { cx.global::<Theme>().text_secondary } else { style.color },
+            color: if empty { style.color.opacity(0.62) } else { style.color },
             align: if window.is_layout_rtl() { gpui::mirrored_text_align(style.text_align) } else { style.text_align },
             scale: window.scale_factor(),
         }

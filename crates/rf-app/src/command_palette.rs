@@ -62,6 +62,8 @@ fn commands() -> Vec<Cmd> {
         cmd!("Bağlantıdan indir…", "", L::Download, DownloadFromLink),
         cmd!("Yenile", "F5", L::RotateCw, Refresh),
         cmd!("Ağ sürücüsüne bağlan…", "", L::Network, MapNetworkDrive),
+        // (二次开发: SSH 服务器窗口)
+        cmd!("SSH 服务器…", "Ctrl+Alt+S", L::Server, OpenSshServers),
         cmd!("rustyfiles'ı yeniden başlat", "Ctrl+Alt+Shift+R", L::RotateCw, RestartApp),
         cmd!("Oturumu kaydet…", "", L::Save, SaveSession),
         cmd!("Ağ sürücüsü bağlantısını kes…", "", L::Network, DisconnectNetworkDrive),

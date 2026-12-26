@@ -479,6 +479,60 @@ pub fn list(url: &str) -> std::io::Result<Vec<Entry>> {
     })
 }
 
+/// What one command run on a server gave back (`exec`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOut {
+    pub stdout: String,
+    pub stderr: String,
+    /// The command's exit status, 0 when the server sent none.
+    pub status: u32,
+}
+
+/// The `user@host:port` a connection is kept and asked about under, for a server named by its parts (`SftpUrl::target`).
+pub fn target_of(user: &str, host: &str, port: u16) -> String {
+    format!("{user}@{host}:{port}")
+}
+
+/// Runs `command` on the server as `ssh host command` does (the server's shell runs it): its output and exit status. The
+/// connection is the one a listing of the same server uses, so a password typed once ([`set_password`]) serves both ways, and a
+/// connection already open is kept for the next command. An error may carry a [`Question`] for the user.
+/// Blocking: call off the interface thread.
+pub fn exec(user: &str, host: &str, port: u16, command: &str) -> std::io::Result<ExecOut> {
+    let u = SftpUrl { host: host.to_string(), port, user: Some(user.to_string()), path: "/".to_string() };
+    runtime().block_on(async {
+        let c = conn(&u).await?;
+        match exec_on(&c._handle, command).await {
+            // a connection the server closed meanwhile is opened again once (a command is run twice only when it never started)
+            Err(_) if c._handle.is_closed() => {
+                pool().lock().unwrap().remove(&u.target());
+                let c = conn(&u).await?;
+                exec_on(&c._handle, command).await
+            }
+            r => r,
+        }
+    })
+}
+
+async fn exec_on(handle: &client::Handle<Client>, command: &str) -> std::io::Result<ExecOut> {
+    let mut channel = handle.channel_open_session().await.map_err(|e| fail(e.to_string()))?;
+    channel.exec(true, command.as_bytes().to_vec()).await.map_err(|e| fail(e.to_string()))?;
+    let (mut out, mut err, mut status) = (Vec::new(), Vec::new(), None);
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            russh::ChannelMsg::Data { data } => out.extend_from_slice(&data),
+            // 1 is the command's stderr; anything else is the server's own noise and is left out
+            russh::ChannelMsg::ExtendedData { data, ext } if ext == 1 => err.extend_from_slice(&data),
+            russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            _ => {}
+        }
+    }
+    Ok(ExecOut {
+        stdout: String::from_utf8_lossy(&out).into_owned(),
+        stderr: String::from_utf8_lossy(&err).into_owned(),
+        status: status.unwrap_or(0),
+    })
+}
+
 /// Runs `work` on `url`'s server with the server's path of `url` (`/~` resolved). A connection the server already closed is opened
 /// again first; nothing that changes the server is tried twice, since a connection lost halfway may have done its part.
 fn on_server<T>(url: &str, work: impl AsyncFn(&SftpSession, String) -> std::io::Result<T>) -> std::io::Result<T> {
@@ -979,6 +1033,72 @@ mod tests {
         // asked again, the kept connection answers
         let again = list(&base).expect("list again");
         assert_eq!(again.len(), entries.len());
+    }
+
+    /// Runs a command on the server of `RF_SFTP_EXEC_TEST` (a `user@host:port` target; password in `RF_SFTP_EXEC_PASS`):
+    /// stdout, stderr and exit status all come back, and the connection stays usable for a listing afterwards.
+    #[test]
+    fn live_exec() {
+        let Ok(target) = std::env::var("RF_SFTP_EXEC_TEST") else { return };
+        let pass = std::env::var("RF_SFTP_EXEC_PASS").unwrap_or_default();
+        let Some((userhost, port)) = target.rsplit_once(':') else { panic!("target must be user@host:port") };
+        let (user, host) = userhost.split_once('@').expect("target must be user@host:port");
+        let port: u16 = port.parse().unwrap();
+        let url = format!("sftp://{user}@{host}:{port}/");
+        // unknown server key: trust the one it shows (a throwaway local test server)
+        let err = exec(user, host, port, "true").expect_err("first contact asks");
+        if let Some(Question::UnknownKey { target, fingerprint, .. }) = Question::decode(&err.to_string()) {
+            trust(&target, &fingerprint).expect("trust");
+        }
+        if !pass.is_empty() {
+            set_password(&target, pass.clone());
+        }
+        let out = exec(user, host, port, "echo out-ok; echo err-ok >&2; exit 7").expect("exec");
+        assert!(out.stdout.contains("out-ok"), "{out:?}");
+        assert!(out.stderr.contains("err-ok"), "{out:?}");
+        assert_eq!(out.status, 7, "{out:?}");
+        // the pooled connection made by exec serves a listing without a new password
+        let entries = list(&url).expect("list after exec");
+        assert!(!entries.is_empty());
+    }
+
+    /// Uploads a local file and a nested folder into a chosen remote subdirectory of `RF_SFTP_UPLOAD_TEST`
+    /// (`user@host:port`; password in `RF_SFTP_EXEC_PASS`) via `upload_tree_as`, the entry drop/paste uses.
+    #[test]
+    fn live_upload_to_chosen_dir() {
+        let Ok(target) = std::env::var("RF_SFTP_UPLOAD_TEST") else { return };
+        let pass = std::env::var("RF_SFTP_EXEC_PASS").unwrap_or_default();
+        let Some((userhost, port)) = target.rsplit_once(':') else { panic!("target must be user@host:port") };
+        let (user, host) = userhost.split_once('@').expect("target must be user@host:port");
+        let port: u16 = port.parse().unwrap();
+        if !pass.is_empty() {
+            set_password(&target, pass.clone());
+        }
+        let home = exec(user, host, port, "printf %s \"$HOME\"").expect("home exec").stdout.trim().to_string();
+        assert!(!home.is_empty(), "remote home must resolve");
+        let base_url = format!("sftp://{user}@{host}:{port}{home}");
+        if !pass.is_empty() {
+            set_password(&target, pass.clone());
+        }
+        let _ = exec(user, host, port, "mkdir -p \"$HOME/uploads/nested_dir\" && rm -f \"$HOME/uploads/up-test-file.txt\" && rm -rf \"$HOME/uploads/up-test-folder\"");
+
+        let local_dir = std::env::temp_dir().join(format!("rf-sftp-upload-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&local_dir);
+        std::fs::create_dir_all(local_dir.join("up-test-folder/inner")).unwrap();
+        std::fs::write(local_dir.join("up-test-file.txt"), b"dragged-to-chosen-dir").unwrap();
+        std::fs::write(local_dir.join("up-test-folder/inner/hello.txt"), b"inner-payload").unwrap();
+
+        let uploads_url = format!("{base_url}/uploads");
+        upload_tree_as(&local_dir.join("up-test-file.txt"), &uploads_url, "up-test-file.txt").expect("upload file");
+        upload_tree_as(&local_dir.join("up-test-folder"), &uploads_url, "up-test-folder").expect("upload folder");
+
+        let names: Vec<String> = list(&uploads_url).expect("list uploads").into_iter().map(|e| e.name.to_string()).collect();
+        assert!(names.iter().any(|n| n == "up-test-file.txt"), "{names:?}");
+        assert!(names.iter().any(|n| n == "up-test-folder"), "{names:?}");
+        let check = exec(user, host, port, "cat \"$HOME/uploads/up-test-file.txt\"; echo; cat \"$HOME/uploads/up-test-folder/inner/hello.txt\"").expect("verify content");
+        assert_eq!(check.stdout, "dragged-to-chosen-dir\ninner-payload", "{check:?}");
+
+        let _ = std::fs::remove_dir_all(&local_dir);
     }
 
     /// The whole way in, against four local servers with known_hosts and keys of a home of their own (USERPROFILE set to a test
