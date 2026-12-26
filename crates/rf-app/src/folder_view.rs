@@ -15185,6 +15185,7 @@ impl Render for FolderView {
                             }
                             // (this tab stays on the analysis: the workspace opens the folder in a tab of its own)
                             crate::disk_usage::DiskEvent::OpenInNewTab(path) => cx.emit(FolderEvent::OpenInNewTab(Location::Path(path.clone()))),
+                            crate::disk_usage::DiskEvent::SwitchRoot(path) => this.navigate(Location::DiskUsage(path.clone()), cx),
                             crate::disk_usage::DiskEvent::Delete(paths) => this.delete_paths(paths.clone(), false, window, cx),
                         })
                         .detach();

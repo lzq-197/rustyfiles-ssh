@@ -4326,6 +4326,22 @@ pub const EN: &[(&str, &str)] = &[
     // Auto-jump to active rustyfiles folder when Open / Save dialog opens (issue 5544)
     ("Aç / Kaydet penceresi açık rustyfiles klasöründe başlasın", "Start Open / Save dialogs in the active rustyfiles folder"),
     ("Açıkken, çağıran program kendi klasörünü belirtmediyse pencere son etkin rustyfiles sekmesinin klasöründe açılır. Kaydet pencerelerindeki dosya adı korunur.", "When on, dialogs open in the last active rustyfiles tab's folder unless the calling app explicitly chose a folder. Pre-filled file names in Save dialogs are preserved."),
+    ("Disk analizi", "Disk analysis"),
+    ("Boyut ağacı", "Directory sizes"),
+    ("Kare harita", "Treemap"),
+    ("Tüm dosya boyutlarını hızla analiz et, alan payı bir bakışta", "Quickly analyze all file sizes and see space shares at a glance"),
+    ("Şu an taranıyor:", "Scanning:"),
+    ("Taramayı iptal et", "Cancel scan"),
+    ("Tarama iptal edildi", "Scan cancelled"),
+    ("Yeniden tara", "Scan again"),
+    ("Tarama tamamlandı, toplam {n} dosya", "Scan complete, {n} files in total"),
+    ("1 GB üzeri", "Over 1 GB"),
+    ("500 MB ile 1 GB arası", "500 MB to 1 GB"),
+    ("10 MB ile 500 MB arası", "10 MB to 500 MB"),
+    ("İstatistik", "Statistics"),
+    ("Kullanılan", "Used"),
+    ("Disk dosya tablosu okunuyor…", "Reading disk file table…"),
+    ("Detayları gör", "View details"),
 ];
 
 

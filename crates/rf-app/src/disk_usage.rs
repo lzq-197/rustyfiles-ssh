@@ -4,7 +4,7 @@
 //! squarified treemap (folders show their own children inside them, one level deep). A second tab finds duplicate files under the
 //! folder shown (`disk_dupes`, issue 1378).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rf_ui::{Icon, IconName as L, tokens::icon};
@@ -44,10 +44,12 @@ const NEST_MIN: (f32, f32) = (70., 46.);
 
 /// Tab and breadcrumb title: "Disk kullanımı — Windows".
 pub fn title(root: &std::path::Path) -> String {
-    format!("{} — {}", t!("Disk kullanımı"), rf_core::history::display_name(root))
+    format!("{} — {}", t!("Disk analizi"), rf_core::history::display_name(root))
 }
 
 pub enum DiskEvent {
+    /// Switch this analysis to another drive root (from the directory tree's drive rows).
+    SwitchRoot(PathBuf),
     /// Open this path's folder in a normal view with the item selected.
     ShowInFolder(PathBuf),
     /// Open this folder in a new tab, and leave this tab on the analysis (issue 35: "investigating a large subfolder ruins your
@@ -64,6 +66,58 @@ impl EventEmitter<DiskEvent> for DiskUsageView {}
 enum Tab {
     Usage,
     Duplicates,
+}
+
+/// How the Usage page presents the scan: folder tree + four-column data-bar list (default), or the classic treemap.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UsageStyle {
+    TreeList,
+    Map,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListSort {
+    Size,
+    Name,
+}
+
+/// File-count and byte totals for the three size classes in the post-scan summary card.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct FileStats {
+    files: u64,
+    over_1g: (u64, u64),
+    m500_1g: (u64, u64),
+    m10_500: (u64, u64),
+}
+
+#[derive(Clone)]
+struct TreeResize;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListMode {
+    Folder,
+    Files,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileFilter {
+    All,
+    Over1G,
+    M500To1G,
+    M10To500,
+}
+
+impl FileFilter {
+    fn accepts(self, w: u64) -> bool {
+        const MB: u64 = 1024 * 1024;
+        const GB: u64 = 1024 * 1024 * 1024;
+        match self {
+            FileFilter::All => true,
+            FileFilter::Over1G => w >= GB,
+            FileFilter::M500To1G => (500 * MB..GB).contains(&w),
+            FileFilter::M10To500 => (10 * MB..500 * MB).contains(&w),
+        }
+    }
 }
 
 /// One drawn rectangle of the treemap.
@@ -102,6 +156,23 @@ pub struct DiskUsageView {
     started: std::time::Instant,
     /// The folders the mouse's Back button came up from, the last one first: its Forward button goes down them again (issue 1495).
     ahead: Vec<u32>,
+    usage_style: UsageStyle,
+    list_mode: ListMode,
+    file_filter: FileFilter,
+    all_files: Vec<u32>,
+    files_matched: usize,
+    list_sort: ListSort,
+    sort_desc: bool,
+    tree_open: std::collections::BTreeSet<u32>,
+    outer_open: bool,
+    pc_open: bool,
+    drives: Vec<(String, PathBuf, u64, u64)>,
+    mtime_cache: std::collections::HashMap<u32, String>,
+    stats: Option<FileStats>,
+    show_summary: bool,
+    cancelled: bool,
+    tree_w: f32,
+    tree_scroll: gpui::ScrollHandle,
     /// The folder that was shown when F5 started a new scan: shown again when the new tree arrives (issue 2172).
     reopen: Option<PathBuf>,
     _poll: Option<Task<()>>,
@@ -129,6 +200,23 @@ impl DiskUsageView {
             cells: None,
             started: std::time::Instant::now(),
             ahead: Vec::new(),
+            usage_style: UsageStyle::TreeList,
+            list_mode: ListMode::Folder,
+            file_filter: FileFilter::All,
+            all_files: Vec::new(),
+            files_matched: 0,
+            list_sort: ListSort::Size,
+            sort_desc: true,
+            tree_open: [0u32].into_iter().collect(),
+            outer_open: true,
+            pc_open: true,
+            drives: load_drives(),
+            mtime_cache: std::collections::HashMap::new(),
+            stats: None,
+            show_summary: true,
+            cancelled: false,
+            tree_w: 330.0,
+            tree_scroll: gpui::ScrollHandle::new(),
             reopen: None,
             _poll: None,
         };
@@ -146,6 +234,12 @@ impl DiskUsageView {
         self.scan = Some(DiskScan::start_with(self.root.clone(), crate::admin_helper::fast_tree));
         self.tree = None;
         self.progress = (0, 0);
+        self.stats = None;
+        self.all_files.clear();
+        self.files_matched = 0;
+        self.mtime_cache.clear();
+        self.cancelled = false;
+        self.drives = load_drives();
         self.cur = 0;
         self.kids.clear();
         self.selected.clear();
@@ -173,7 +267,11 @@ impl DiskUsageView {
                     if let Some(t) = scan.take() {
                         // (after F5, the folder that was on screen, if it is still there)
                         v.cur = v.reopen.take().and_then(|p| t.find(&p)).unwrap_or(0);
+                        v.stats = Some(compute_file_stats((0..t.len() as u32).filter(|&i| !t.is_dir(i)).map(|i| t.weight(i, v.metric))));
                         v.tree = Some(Arc::new(t));
+                        v.all_files = sorted_file_ids(v.tree.as_ref().unwrap(), v.metric);
+                        v.mtime_cache.clear();
+                        v.tree_open.insert(0);
                         v.scan = None;
                         v.refresh_kids();
                         cx.notify();
@@ -204,6 +302,7 @@ impl DiskUsageView {
             self._dupes_sub = Some(cx.subscribe(&view, |_, _, ev: &DiskEvent, cx| match ev {
                 DiskEvent::ShowInFolder(p) => cx.emit(DiskEvent::ShowInFolder(p.clone())),
                 DiskEvent::OpenInNewTab(p) => cx.emit(DiskEvent::OpenInNewTab(p.clone())),
+                DiskEvent::SwitchRoot(p) => cx.emit(DiskEvent::SwitchRoot(p.clone())),
                 DiskEvent::Delete(p) => cx.emit(DiskEvent::Delete(p.clone())),
             }));
             self.dupes = Some(view);
@@ -214,15 +313,49 @@ impl DiskUsageView {
 
     fn refresh_kids(&mut self) {
         self.cells = None;
-        self.kids = self.tree.as_ref().map(|t| t.sorted_children(self.cur, self.metric)).unwrap_or_default();
+        let Some(t) = &self.tree else {
+            self.kids.clear();
+            self.files_matched = 0;
+            return;
+        };
+        if self.usage_style == UsageStyle::TreeList && self.list_mode == ListMode::Files {
+            let f = self.file_filter;
+            let m = self.metric;
+            let mut filtered: Vec<u32> = self.all_files.iter().copied().filter(|&id| f.accepts(t.weight(id, m))).collect();
+            self.files_matched = filtered.len();
+            match (self.list_sort, self.sort_desc) {
+                (ListSort::Size, true) => {}
+                (ListSort::Size, false) => filtered.reverse(),
+                (ListSort::Name, desc) => filtered.sort_by(|&a, &b| cmp_items(t.name(a), t.weight(a, m), t.name(b), t.weight(b, m), false, desc)),
+            }
+            self.kids = filtered.into_iter().take(TL_LIST_MAX).collect();
+            return;
+        }
+        self.files_matched = self.kids.len();
+        self.kids = t.sorted_children(self.cur, self.metric);
+        if self.usage_style == UsageStyle::TreeList {
+            let m = self.metric;
+            let by_size = self.list_sort == ListSort::Size;
+            let desc = self.sort_desc;
+            self.kids.sort_by(|&a, &b| cmp_items(t.name(a), t.weight(a, m), t.name(b), t.weight(b, m), by_size, desc));
+        }
     }
 
     fn go(&mut self, id: u32, cx: &mut Context<Self>) {
         // a folder picked by hand: the way Back came up no longer leads anywhere
         self.ahead.clear();
+        self.list_mode = ListMode::Folder;
         self.cur = id;
         self.selected.clear();
         self.anchor = None;
+        if let Some(t) = &self.tree {
+            let mut p = t.parent(id);
+            while let Some(up) = p {
+                self.tree_open.insert(up);
+                p = t.parent(up);
+            }
+        }
+        self.tree_open.insert(id);
         self.refresh_kids();
         cx.notify();
     }
@@ -273,6 +406,12 @@ impl DiskUsageView {
     fn set_metric(&mut self, m: Metric, cx: &mut Context<Self>) {
         if self.metric != m {
             self.metric = m;
+            if let Some(t) = &self.tree {
+                self.stats = Some(compute_file_stats((0..t.len() as u32).filter(|&i| !t.is_dir(i)).map(|i| t.weight(i, m))));
+            }
+            if let Some(t) = &self.tree {
+                self.all_files = sorted_file_ids(t, m);
+            }
             self.refresh_kids();
             cx.notify();
         }
@@ -514,11 +653,827 @@ fn count(n: u64) -> String {
     crate::bench_view::count(n)
 }
 
+
+impl DiskUsageView {
+    fn set_style(&mut self, style: UsageStyle, cx: &mut Context<Self>) {
+        if self.usage_style != style {
+            self.usage_style = style;
+            self.refresh_kids();
+        }
+        if self.tab != Tab::Usage {
+            self.set_tab(Tab::Usage, cx);
+        }
+        cx.notify();
+    }
+
+    fn set_list_mode(&mut self, mode: ListMode, cx: &mut Context<Self>) {
+        self.list_mode = mode;
+        if mode == ListMode::Folder {
+            self.file_filter = FileFilter::All;
+        }
+        if self.list_sort == ListSort::Size && mode == ListMode::Files {
+            self.sort_desc = true;
+        }
+        self.selected.clear();
+        self.refresh_kids();
+        cx.notify();
+    }
+
+    fn show_file_bucket(&mut self, filter: FileFilter, cx: &mut Context<Self>) {
+        self.list_mode = ListMode::Files;
+        self.file_filter = filter;
+        self.sort_desc = true;
+        if self.list_sort != ListSort::Size {
+            self.list_sort = ListSort::Size;
+        }
+        self.selected.clear();
+        self.set_tab(Tab::Usage, cx);
+        self.usage_style = UsageStyle::TreeList;
+        self.refresh_kids();
+        cx.notify();
+    }
+
+    fn open_parent_folder(&mut self, id: u32, cx: &mut Context<Self>) {
+        if let Some(t) = &self.tree {
+            let parent = t.parent(id).unwrap_or(0);
+            self.list_mode = ListMode::Folder;
+            self.file_filter = FileFilter::All;
+            self.go(parent, cx);
+        }
+    }
+
+    fn cancel_scan(&mut self, cx: &mut Context<Self>) {
+        if let Some(scan) = self.scan.take() {
+            scan.cancel();
+            drop(scan);
+        }
+        self.cancelled = true;
+        cx.notify();
+    }
+
+    fn mtime_for(&mut self, id: u32, path: &Path) -> String {
+        if let Some(s) = self.mtime_cache.get(&id) {
+            return s.clone();
+        }
+        let s = std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| format::datetime(d.as_millis() as i64))
+            .unwrap_or_default();
+        self.mtime_cache.insert(id, s.clone());
+        s
+    }
+
+    /// Directory analysis page: summary card on top, expandable folder tree with size bars on the left,
+    /// and a four-column list (name, type, modified date, size with data bar and share) on the right.
+    fn render_tree_list(&mut self, _window: &mut Window, cx: &mut Context<Self>, p: &Palette) -> gpui::AnyElement {
+        let t = self.tree.clone().expect("tree");
+        let metric = self.metric;
+        let cur = self.cur;
+        let images = crate::look::LookManager::images(cx);
+
+        // ---- left tree rows
+        let mut tree_rows: Vec<gpui::AnyElement> = Vec::new();
+        let pc_open = self.pc_open;
+        tree_rows.push(
+            h_flex()
+                .id("tl-pc")
+                .h(px(28.))
+                .w_full()
+                .pl(px(6.))
+                .pr_2()
+                .gap_1p5()
+                .items_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .child(
+                    div().id("tl-pc-chev").w(px(14.)).flex_shrink_0().flex().items_center().justify_center()
+                        .child(Icon::new(if pc_open { L::ChevronDown } else { L::ChevronRight }).size(px(12.)).text_color(p.text_tertiary))
+                        .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                            v.pc_open = !v.pc_open;
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
+                .child(Icon::new(L::FolderTree).size(px(15.)).text_color(p.accent))
+                .child(div().flex_1().min_w_0().text_sm().text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(t!("Bu bilgisayar").to_string()))
+                .into_any_element(),
+        );
+
+        if pc_open {
+            let analyzed_drive: Option<PathBuf> = self.drives.iter()
+                .find(|(_, r, _, _)| self.root.starts_with(r))
+                .map(|(_, r, _, _)| r.clone());
+            let root_is_drive = self.root.parent().is_none();
+            for (d_idx, (dname_ref, droot_ref, free, total)) in self.drives.iter().enumerate() {
+                let dname = dname_ref.clone();
+                let droot = droot_ref.clone();
+                let is_active = analyzed_drive.as_ref() == Some(&droot);
+                let used_bytes = total.saturating_sub(*free);
+                if is_active && root_is_drive {
+                    // Drive row represents node 0 itself.
+                    let expanded = self.tree_open.contains(&0u32);
+                    tree_rows.push(
+                        h_flex()
+                            .id(("tl-drv", d_idx))
+                            .h(px(28.))
+                            .w_full()
+                            .pl(px(20.))
+                            .pr_2()
+                            .gap_1p5()
+                            .items_center()
+                            .cursor_pointer()
+                            .when(self.cur == 0, |d| d.bg(p.selection))
+                            .when(self.cur != 0, |d| d.hover(|s| s.bg(p.hover)))
+                            .on_click(cx.listener(|v, _, _, cx| v.go(0, cx)))
+                            .child(
+                                div().id("tl-drv-chev").w(px(14.)).flex_shrink_0().flex().items_center().justify_center()
+                                    .child(Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(px(12.)).text_color(p.text_tertiary))
+                                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                        if !v.tree_open.remove(&0u32) {
+                                            v.tree_open.insert(0u32);
+                                        }
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(Icon::new(L::HardDrive).size(px(15.)).text_color(p.accent))
+                            .child(div().flex_1().min_w_0().text_sm().text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(dname.clone()))
+                            .child(div().flex_shrink_0().ml_2().text_xs().text_color(p.text_secondary).whitespace_nowrap().child(format!("{} {}", t!("Kullanılan"), format::size(used_bytes))))
+                        .into_any_element(),
+                    );
+                    let mut nodes: Vec<(u32, usize)> = Vec::new();
+                    collect_tree_children(&t, metric, &self.tree_open, 0, 2, &mut nodes);
+                    for (id, depth) in nodes {
+                        tree_rows.push(self.render_tree_node(&t, metric, id, depth, used_bytes.max(1), p, cx));
+                    }
+                } else if is_active {
+                    // Analyzing a subfolder of a drive: drive row wraps the scanned root.
+                    let expanded = self.outer_open;
+                    tree_rows.push(
+                        h_flex()
+                            .id("tl-drv-sub")
+                            .h(px(28.))
+                            .w_full()
+                            .pl(px(20.))
+                            .pr_2()
+                            .gap_1p5()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(move |_v, _: &ClickEvent, _, cx| cx.emit(DiskEvent::SwitchRoot(droot.clone()))))
+                            .child(
+                                div().id("tl-drv-sub-chev").w(px(14.)).flex_shrink_0().flex().items_center().justify_center()
+                                    .child(Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(px(12.)).text_color(p.text_tertiary))
+                                    .on_click(cx.listener(|v, _: &ClickEvent, _, cx| {
+                                        v.outer_open = !v.outer_open;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(Icon::new(L::HardDrive).size(px(15.)).text_color(p.accent))
+                            .child(div().flex_1().min_w_0().text_sm().text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(dname.clone()))
+                            .child(div().flex_shrink_0().ml_2().text_xs().text_color(p.text_secondary).whitespace_nowrap().child(format!("{} {}", t!("Kullanılan"), format::size(used_bytes))))
+                        .into_any_element(),
+                    );
+                    if expanded {
+                        for (id, depth) in collect_node_subtree(&t, metric, &self.tree_open, 0, 2) {
+                            tree_rows.push(self.render_tree_node(&t, metric, id, depth, root_w_safe(&t, metric), p, cx));
+                        }
+                    }
+                } else {
+                    tree_rows.push(
+                        h_flex()
+                            .id(("tl-odrv", d_idx))
+                            .h(px(28.))
+                            .w_full()
+                            .pl(px(20.))
+                            .pr_2()
+                            .gap_1p5()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(move |_v, _: &ClickEvent, _, cx| {
+                                cx.emit(DiskEvent::SwitchRoot(droot.clone()));
+                            }))
+                            .child(div().w(px(14.)).flex_shrink_0())
+                            .child(Icon::new(L::HardDrive).size(px(15.)).text_color(p.text_secondary))
+                            .child(div().flex_1().min_w_0().text_sm().text_color(p.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(dname.clone()))
+                            .child(div().flex_shrink_0().ml_2().text_xs().text_color(p.text_secondary).whitespace_nowrap().child(format!("{} {}", t!("Kullanılan"), format::size(used_bytes))))
+                        .into_any_element(),
+                    );
+                }
+            }
+            if analyzed_drive.is_none() {
+                for (id, depth) in collect_node_subtree(&t, metric, &self.tree_open, 0, 1) {
+                    tree_rows.push(self.render_tree_node(&t, metric, id, depth, root_w_safe(&t, metric), p, cx));
+                }
+            }
+        }
+
+        // ---- right four-column list
+        let mut files_bar: Option<gpui::AnyElement> = None;
+        if self.list_mode == ListMode::Files {
+            let st = self.stats.unwrap_or_default();
+            let mk_chip = |id: &'static str, label: String, cnt: u64, f: FileFilter, cx: &mut Context<Self>| {
+                let on = self.file_filter == f;
+                div()
+                    .id(id)
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .when(on, |d| d.bg(p.accent).text_color(p.window_bg))
+                    .when(!on, |d| d.bg(p.pressed).text_color(p.text_secondary).hover(|s| s.text_color(p.text)))
+                    .child(format!("{} ({})", label, count(cnt)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.file_filter = f;
+                        v.selected.clear();
+                        v.refresh_kids();
+                        cx.notify();
+                    }))
+            };
+            files_bar = Some(
+                h_flex()
+                    .h(px(32.))
+                    .px_2()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(p.divider)
+                    .child(mk_chip("ff-all", t!("Tümü").to_string(), st.files, FileFilter::All, cx))
+                    .child(mk_chip("ff-1g", t!("1 GB üzeri").to_string(), st.over_1g.0, FileFilter::Over1G, cx))
+                    .child(mk_chip("ff-500", t!("500 MB ile 1 GB arası").to_string(), st.m500_1g.0, FileFilter::M500To1G, cx))
+                    .child(mk_chip("ff-10m", t!("10 MB ile 500 MB arası").to_string(), st.m10_500.0, FileFilter::M10To500, cx))
+                    .child(div().flex_1().min_w_0())
+                    .child(div().flex_shrink_0().text_xs().text_color(p.text_tertiary).child(format!("{} {}", count(self.files_matched as u64), t!("dosya"))))
+                    .into_any_element(),
+            );
+        }
+        let total = t.weight(cur, metric).max(1);
+        let name_arrow = if self.list_sort == ListSort::Name { if self.sort_desc { " ↓" } else { " ↑" } } else { "" };
+        let size_arrow = if self.list_sort == ListSort::Size { if self.sort_desc { " ↓" } else { " ↑" } } else { "" };
+
+        let all = !self.kids.is_empty() && self.kids.iter().take(TL_LIST_MAX).all(|k| self.selected.contains(k));
+        let any = !self.selected.is_empty();
+        let col_hdr = h_flex()
+            .h(px(32.))
+            .w_full()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.divider)
+            .bg(p.card_bg)
+            .text_xs()
+            .text_color(p.text_secondary)
+            .child(
+                h_flex()
+                    .id("tl-sort-name")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl_1p5()
+                    .pr_2()
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(p.text))
+                    .child(
+                        check_box("tl-chk-all", all, any && !all, p)
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if all { v.select_none(cx) } else { v.select_all(cx) }
+                            }))
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    )
+                    .child(format!("{}{}", t!("Ad"), name_arrow))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if v.list_sort == ListSort::Name {
+                            v.sort_desc = !v.sort_desc;
+                        } else {
+                            v.list_sort = ListSort::Name;
+                            v.sort_desc = false;
+                        }
+                        v.refresh_kids();
+                        cx.notify();
+                    })),
+            )
+            .child(div().w(px(120.)).flex_shrink_0().px_1().child(t!("Tür").to_string()))
+            .child(div().w(px(155.)).flex_shrink_0().px_1().child(t!("Değiştirme tarihi").to_string()))
+            .child(
+                h_flex()
+                    .id("tl-sort-size")
+                    .w(px(230.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .px_2()
+                    .items_center()
+                    .justify_end()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(p.text))
+                    .child(format!("{}{}", t!("Boyut"), size_arrow))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        if v.list_sort == ListSort::Size {
+                            v.sort_desc = !v.sort_desc;
+                        } else {
+                            v.list_sort = ListSort::Size;
+                            v.sort_desc = true;
+                        }
+                        v.refresh_kids();
+                        cx.notify();
+                    })),
+            );
+
+        let mut list = v_flex().id("tl-rows").flex_1().min_h_0().overflow_y_scroll().p_1().gap(px(1.));
+        let kids_page: Vec<u32> = self.kids.iter().take(TL_LIST_MAX).copied().collect();
+        for (i, id) in kids_page.into_iter().enumerate() {
+            let w = t.weight(id, metric);
+            let is_dir = t.is_dir(id);
+            let sel = self.selected.contains(&id);
+            let hov = self.hover == Some(id);
+            let cat = category_of(&t, id);
+            let real = images.update(cx, |c, cx| c.path_icon(t.path(cur).join(t.name(id)), cx));
+            let type_label = if is_dir {
+                t!("Klasör").to_string()
+            } else {
+                match Path::new(t.name(id)).extension() {
+                    Some(ext) if !ext.is_empty() => format!("{} {}", ext.to_string_lossy().to_uppercase(), t!("Dosya")),
+                    _ => t!("Dosya").to_string(),
+                }
+            };
+            let mt = self.mtime_for(id, &t.path(id));
+            let file_path = t.path(id);
+            let parent_str = t.parent(id).map(|p| t.path(p).to_string_lossy().into_owned()).unwrap_or_default();
+            let show_parent = self.list_mode == ListMode::Files && !parent_str.is_empty();
+            let frac = w as f64 / total as f64;
+            let frac_f = frac.clamp(0.0, 1.0) as f32;
+            let bar_col = with_alpha(p.accent, if p.dark { 0.28 } else { 0.18 });
+            let size_label = format!("{} [{}]", format::size(w), share_pct2(w, total));
+
+            list = list.child(
+                h_flex()
+                    .id(("tl-row", i))
+                    .tooltip(move |_, cx| {
+                        let tip = if file_path.exists() { file_path.to_string_lossy().into_owned() } else { String::new() };
+                        rf_ui::tooltip::text(tip, cx)
+                    })
+                    .relative()
+                    .h(px(29.))
+                    .w_full()
+                    .px_2()
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(sel, |d| d.bg(p.selection))
+                    .when(!sel && hov, |d| d.bg(p.hover))
+                    .on_hover(cx.listener(move |v, on: &bool, _, cx| {
+                        let want = on.then_some(id);
+                        if *on && v.hover != want || !*on && v.hover == Some(id) {
+                            v.hover = want;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| v.click(id, ev, cx)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |v, _, window, cx| v.context_menu(id, window, cx)))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |v, _, _, cx| v.open_in_new_tab(id, cx)))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .gap_1p5()
+                            .items_center()
+                            .pr_2()
+                            .child(
+                                check_box(("tl-chk", i), sel, false, p)
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |v, _: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        v.toggle(id, cx);
+                                    }))
+                                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                            )
+                            .child(if is_dir {
+                                div().id(("tl-go", i)).w(px(14.)).h_full().flex_shrink_0().flex().items_center().justify_center().cursor_pointer()
+                                    .child(Icon::new(L::ChevronRight).size(px(12.)).text_color(p.text_tertiary))
+                                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        v.go(id, cx);
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                div().id(("tl-locate", i)).w(px(14.)).h_full().flex_shrink_0().flex().items_center().justify_center().cursor_pointer()
+                                    .child(Icon::new(L::FolderSearch).size(px(12.)).text_color(p.text_tertiary))
+                                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        v.open_parent_folder(id, cx);
+                                    }))
+                                    .into_any_element()
+                            })
+                            .child(match real {
+                                Some(picture) => img(picture).size(px(16.)).flex_shrink_0().into_any_element(),
+                                None => Icon::new(icons::icon_for(cat)).size(icon::MD).text_color(theme::kind_color(cat, p.dark)).into_any_element(),
+                            })
+                            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(t.name(id).to_string()))
+                            .when(show_parent, |d| {
+                                d.child(div().w(px(165.)).flex_shrink_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_xs().text_color(p.text_tertiary).child(parent_str))
+                            }),
+                    )
+                    .child(div().w(px(120.)).flex_shrink_0().px_1().text_xs().text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(type_label))
+                    .child(div().w(px(155.)).flex_shrink_0().px_1().text_xs().text_color(p.text_secondary).whitespace_nowrap().overflow_hidden().text_ellipsis().child(mt))
+                    .child(
+                        div().w(px(230.)).flex_shrink_0().pl_2().pr_1().child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(22.))
+                                .rounded(px(4.))
+                                .overflow_hidden()
+                                .child(div().absolute().left(px(0.)).top(px(0.)).bottom(px(0.)).w(relative(frac_f)).bg(bar_col))
+                                .child(
+                                    div().relative().w_full().h_full().flex().items_center().px_1p5().text_xs().text_color(p.text).whitespace_nowrap().overflow_hidden().child(size_label),
+                                ),
+                        ),
+                    ),
+            );
+        }
+        if self.kids.is_empty() {
+            list = list.child(div().p_4().text_sm().text_color(p.text_tertiary).child(t!("Bu klasör boş").to_string()));
+        } else if self.kids.len() > TL_LIST_MAX {
+            let more = self.kids.len() - TL_LIST_MAX;
+            list = list.child(div().px_3().py_2().text_xs().text_color(p.text_tertiary).child(format!("+{} {}", count(more as u64), t!("öğe daha"))));
+        }
+
+        // ---- slim selection bar, shown only while items are picked
+        let picked = self.picked();
+        let picked_w: u64 = picked.iter().map(|&id| t.weight(id, metric)).sum();
+        let sel_bar = h_flex()
+            .h(px(30.))
+            .px_3()
+            .gap_2()
+            .items_center()
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(p.divider)
+            .bg(with_alpha(p.accent, 0.06))
+            .text_xs()
+            .text_color(p.text_secondary)
+            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(
+                format!("{}  ·  {}", crate::i18n::items_selected(picked.len()), format::size(picked_w)),
+            ))
+            .child(
+                h_flex()
+                    .id("tl-clear-sel")
+                    .px_2()
+                    .py_0p5()
+                    .rounded(theme::RADIUS_SM)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(t!("İptal").to_string())
+                    .on_click(cx.listener(|v, _, _, cx| v.select_none(cx))),
+            )
+            .child(
+                h_flex()
+                    .id("tl-delete")
+                    .px_2()
+                    .py_0p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.pressed)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(Icon::new(L::Trash).size(px(12.)))
+                    .child(t!("Sil").to_string())
+                    .on_click(cx.listener(|v, _, _, cx| cx.emit(DiskEvent::Delete(v.selected_paths())))),
+            );
+
+        // ---- summary card (three file-size buckets, image-3 style)
+        let mut summary_card: Option<gpui::AnyElement> = None;
+        if self.show_summary {
+            if let Some(st) = self.stats {
+                let fill = with_alpha(p.accent, if p.dark { 0.32 } else { 0.20 });
+                let b1_share = st.over_1g.0 as f32 / st.files.max(1) as f32;
+                let b2_share = st.m500_1g.0 as f32 / st.files.max(1) as f32;
+                let b3_share = st.m10_500.0 as f32 / st.files.max(1) as f32;
+                let card = v_flex()
+                    .mx_3()
+                    .mt_2()
+                    .px_4()
+                    .py_3()
+                    .flex_shrink_0()
+                    .rounded(px(8.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .mb_3()
+                            .text_sm()
+                            .text_color(p.text)
+                            .child(div().flex_1().min_w_0().child(
+                                t!("Tarama tamamlandı, toplam {n} dosya").to_string().replace("{n}", &count(st.files)),
+                            ))
+                            .when(t.skipped() > 0, |d| {
+                                d.child(div().text_xs().text_color(p.text_tertiary).child(format!("{} {}", t.skipped(), t!("klasör okunamadı"))))
+                            })
+                            .child(
+                                div()
+                                    .id("tl-view-files-detail")
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(theme::RADIUS_SM)
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(p.accent)
+                                    .hover(|s| s.bg(p.hover))
+                                    .child(t!("Detayları gör"))
+                                    .on_click(cx.listener(|v, _, _, cx| v.show_file_bucket(FileFilter::All, cx))),
+                            )
+                            .child(
+                                div().id("tl-close-stats").px_1p5().cursor_pointer().text_color(p.text_tertiary).hover(|s| s.text_color(p.text))
+                                    .child("×")
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.show_summary = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(summary_bucket("sb-1g", t!("1 GB üzeri").to_string(), st.over_1g.0, b1_share, st.files, fill, p, FileFilter::Over1G, self.list_mode == ListMode::Files && self.file_filter == FileFilter::Over1G, cx))
+                            .child(summary_bucket("sb-500", t!("500 MB ile 1 GB arası").to_string(), st.m500_1g.0, b2_share, st.files, fill, p, FileFilter::M500To1G, self.list_mode == ListMode::Files && self.file_filter == FileFilter::M500To1G, cx))
+                            .child(summary_bucket("sb-10m", t!("10 MB ile 500 MB arası").to_string(), st.m10_500.0, b3_share, st.files, fill, p, FileFilter::M10To500, self.list_mode == ListMode::Files && self.file_filter == FileFilter::M10To500, cx)),
+                    );
+                summary_card = Some(card.into_any_element());
+            }
+        }
+
+        // ---- footer
+        let focus = self.hover.or(self.selected.last().copied()).unwrap_or(cur);
+        let mut foot_s = format!("{}  ·  {}", t.path(focus).to_string_lossy(), format::size(t.weight(focus, metric)));
+        if t.is_dir(focus) {
+            foot_s.push_str(&format!("  ·  {} {}", count(t.files(focus) as u64), t!("dosya")));
+        }
+
+        let tree_panel = v_flex()
+            .w(px(self.tree_w))
+            .flex_shrink_0()
+            .h_full()
+            .child(
+                h_flex()
+                    .h(px(32.))
+                    .px_3()
+                    .items_center()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(p.divider)
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(t!("Klasör boyutları").to_string()))
+                    .child(
+                        div()
+                            .id("tl-toggle-stats")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(theme::RADIUS_SM)
+                            .cursor_pointer()
+                            .when(self.show_summary, |d| d.bg(p.selection).text_color(p.text))
+                            .when(!self.show_summary, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
+                            .child(t!("İstatistik").to_string())
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.show_summary = !v.show_summary;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("tl-rescan")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(theme::RADIUS_SM)
+                            .cursor_pointer()
+                            .text_color(p.text_secondary)
+                            .hover(|s| s.bg(p.hover))
+                            .child(t!("Yenile").to_string())
+                            .on_click(cx.listener(|v, _, _, cx| v.rescan(cx))),
+                    ),
+            )
+            .child(v_flex().id("tl-tree-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.tree_scroll).py_1().children(tree_rows));
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .when_some(summary_card, |d, c| d.child(c))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_drag_move(cx.listener(|v, e: &DragMoveEvent<TreeResize>, _, cx| {
+                        let wanted = f32::from(e.event.position.x - e.bounds.left());
+                        let most = (f32::from(e.bounds.size.width) * 0.55).max(230.0);
+                        v.tree_w = wanted.clamp(230.0, most).round();
+                        cx.notify();
+                    }))
+                    .child(tree_panel)
+                    .child(
+                        div()
+                            .id("tl-divider")
+                            .w(px(5.))
+                            .ml(px(-3.))
+                            .flex_shrink_0()
+                            .h_full()
+                            .cursor_col_resize()
+                            .hover(|s| s.bg(p.accent))
+                            .on_drag(TreeResize, |_, _, _, cx| cx.new(|_| ListGhost)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .when_some(files_bar, |d, b| d.child(b))
+                            .child(col_hdr)
+                            .when(any, |d| d.child(sel_bar))
+                            .child(list),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(p.divider)
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(foot_s),
+            )
+            .into_any_element()
+    }
+
+    fn render_tree_node(&self, t: &Arc<DiskTree>, metric: Metric, id: u32, depth: usize, whole: u64, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let w = t.weight(id, metric);
+        let frac = (w as f64 / whole.max(1) as f64).clamp(0.0, 1.0) as f32;
+        let expanded = self.tree_open.contains(&id);
+        let has_kids = t.children(id).any(|c| t.is_dir(c));
+        let bar_col = with_alpha(p.accent, if p.dark { 0.20 } else { 0.12 });
+        let indent = 16.0 + depth.saturating_sub(1) as f32 * 14.0;
+        let label = if t.name(id).is_empty() { rf_core::history::display_name(&t.path(id)) } else { t.name(id).to_string() };
+        h_flex()
+            .id(("tl-tnode", id as usize))
+            .relative()
+            .h(px(27.))
+            .w_full()
+            .pl(px(indent))
+            .pr_2()
+            .gap_1p5()
+            .items_center()
+            .cursor_pointer()
+            .when(self.cur == id, |d| d.bg(p.selection))
+            .when(self.cur != id, |d| d.hover(|s| s.bg(p.hover)))
+            .on_click(cx.listener(move |v, _, _, cx| v.go(id, cx)))
+            .child(div().absolute().left(px(0.)).top(px(0.)).bottom(px(0.)).w(relative(frac)).bg(bar_col))
+            .child(
+                div().relative().w(px(14.)).h_full().flex_shrink_0().flex().items_center().justify_center()
+                    .id(("tl-tchev", id as usize))
+                    .child(Icon::new(if expanded { L::ChevronDown } else { L::ChevronRight }).size(px(12.)).text_color(if has_kids { p.text_secondary } else { p.text_tertiary }))
+                    .on_click(cx.listener(move |v, _: &ClickEvent, _, cx| {
+                        if !v.tree_open.remove(&id) {
+                            v.tree_open.insert(id);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(Icon::new(if expanded { L::FolderOpen } else { L::Folder }).size(px(15.)).text_color(hsla(0.11, 0.72, 0.52, 1.0)))
+            .child(div().relative().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_sm().child(label))
+            .child(div().relative().flex_shrink_0().ml_2().text_xs().text_color(p.text_secondary).whitespace_nowrap().child(format!("{} [{}]", format::size(w), share_pct2(w, whole))))
+            .into_any_element()
+    }
+
+    fn render_scanning(&self, _window: &mut Window, cx: &mut Context<Self>, p: &Palette) -> gpui::AnyElement {
+        if self.cancelled && self.scan.is_none() {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .child(Icon::new(L::ChartPie).size(px(36.)).text_color(p.text_tertiary))
+                .child(div().text_lg().text_color(p.text).child(t!("Tarama iptal edildi")))
+                .child(
+                    div()
+                        .id("du-scan-again")
+                        .px_4()
+                        .py_2()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.accent)
+                        .text_color(p.window_bg)
+                        .cursor_pointer()
+                        .text_sm()
+                        .child(t!("Yeniden tara"))
+                        .on_click(cx.listener(|v, _, _, cx| v.rescan(cx))),
+                )
+                .into_any_element();
+        }
+
+        let (entries, bytes) = self.progress;
+        let secs = self.started.elapsed().as_secs();
+        let used = self.drives.iter()
+            .find(|(_, r, _, _)| self.root.starts_with(r))
+            .map(|(_, _, free, total)| total.saturating_sub(*free))
+            .unwrap_or(0);
+        let pct = if used > 0 { (bytes as f64 * 100.0 / used as f64).clamp(0.0, 99.0) } else { 0.0 };
+        let cur_dir = self.scan.as_ref().map(|s| s.current_path()).unwrap_or_default();
+        let scanning_text = if cur_dir.is_empty() {
+            t!("Disk dosya tablosu okunuyor…").to_string()
+        } else {
+            format!("{} {}", t!("Şu an taranıyor:"), cur_dir)
+        };
+
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .w(px(460.))
+                    .p_6()
+                    .rounded(px(10.))
+                    .bg(p.card_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_lg().text_color(p.text).child(t!("Disk analizi")))
+                            .child(Icon::new(L::ChartPie).size(px(20.)).text_color(p.accent)),
+                    )
+                    .child(div().w_full().text_xs().text_color(p.text_secondary).child(t!("Tüm dosya boyutlarını hızla analiz et, alan payı bir bakışta")))
+                    .child(
+                        div()
+                            .my_2()
+                            .w(px(132.))
+                            .h(px(132.))
+                            .rounded_full()
+                            .bg(with_alpha(p.accent, 0.08))
+                            .border_1()
+                            .border_color(p.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().text_xl().text_color(p.text).child(format!("{:.2}%", pct))),
+                    )
+                    .child(
+                        div().w_full().h(px(6.)).rounded_full().bg(p.pressed).overflow_hidden()
+                            .child(div().h_full().rounded_full().bg(p.accent).w(relative(((pct / 100.0) as f32).clamp(0.005, 1.0)))),
+                    )
+                    .child(
+                        div().w_full().text_sm().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(scanning_text),
+                    )
+                    .child(
+                        div().w_full().text_xs().text_color(p.text_tertiary).child(format!("{} {}  ·  {}  ·  {} s", count(entries), t!("öğe"), format::size(bytes), secs)),
+                    )
+                    .child(
+                        div()
+                            .id("du-cancel-scan")
+                            .mt_2()
+                            .px_5()
+                            .py_2()
+                            .rounded(theme::RADIUS_SM)
+                            .bg(p.accent)
+                            .text_color(p.window_bg)
+                            .cursor_pointer()
+                            .text_sm()
+                            .child(t!("Taramayı iptal et"))
+                            .on_click(cx.listener(|v, _, _, cx| v.cancel_scan(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for DiskUsageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
         let Some(t) = self.tree.as_ref() else {
-            return self.render_scanning(&p).into_any_element();
+            return self.render_scanning(window, cx, &p);
         };
         let metric = self.metric;
         let cur = self.cur;
@@ -598,12 +1553,33 @@ impl Render for DiskUsageView {
                 .on_click(cx.listener(move |v, _, _, cx| v.set_tab(which, cx)))
                 .child(label)
         };
+        let style = self.usage_style;
+        let mode_seg = |id: &'static str, label: &'static str, on: bool| {
+            div()
+                .id(id)
+                .px_2()
+                .py_0p5()
+                .rounded(theme::RADIUS_SM)
+                .text_xs()
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .when(on, |d| d.bg(p.selection).text_color(p.text))
+                .when(!on, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
+                .child(label)
+        };
         let tabs = h_flex()
             .gap_0p5()
             .p_0p5()
             .rounded(theme::RADIUS_SM)
             .bg(p.pressed)
-            .child(tab_seg("t-usage", t!("Kullanım"), Tab::Usage))
+            .child(
+                mode_seg("t-sizes", t!("Boyut ağacı"), tab == Tab::Usage && style == UsageStyle::TreeList)
+                    .on_click(cx.listener(|v, _, _, cx| v.set_style(UsageStyle::TreeList, cx))),
+            )
+            .child(
+                mode_seg("t-map", t!("Kare harita"), tab == Tab::Usage && style == UsageStyle::Map)
+                    .on_click(cx.listener(|v, _, _, cx| v.set_style(UsageStyle::Map, cx))),
+            )
             .child(tab_seg("t-dupes", t!("Kopyalar"), Tab::Duplicates));
         let summary = format!(
             "{} · {}",
@@ -618,6 +1594,24 @@ impl Render for DiskUsageView {
             .border_b_1()
             .border_color(p.divider)
             .child(tabs)
+            .when(tab == Tab::Usage && style == UsageStyle::TreeList, |d| {
+                let lm = self.list_mode;
+                d.child(
+                    h_flex()
+                        .gap_0p5()
+                        .p_0p5()
+                        .rounded(theme::RADIUS_SM)
+                        .bg(p.pressed)
+                        .child(
+                            mode_seg("t-mode-folder", t!("Klasörler"), lm == ListMode::Folder)
+                                .on_click(cx.listener(|v, _, _, cx| v.set_list_mode(ListMode::Folder, cx))),
+                        )
+                        .child(
+                            mode_seg("t-mode-files", t!("Dosyalar"), lm == ListMode::Files)
+                                .on_click(cx.listener(|v, _, _, cx| v.set_list_mode(ListMode::Files, cx))),
+                        ),
+                )
+            })
             .child(up_btn)
             .child(div().flex_1().min_w_0().child(path_row))
             .child(div().text_xs().text_color(p.text_secondary).whitespace_nowrap().child(summary))
@@ -640,6 +1634,17 @@ impl Render for DiskUsageView {
                 .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|v, _: &MouseDownEvent, _, cx| if v.can_forward() { v.forward(cx); cx.stop_propagation(); }))
                 .child(header)
                 .child(div().flex_1().min_h_0().child(d))
+                .into_any_element();
+        }
+
+        if tab == Tab::Usage && self.usage_style == UsageStyle::TreeList {
+            let body = self.render_tree_list(window, cx, &p);
+            return v_flex()
+                .size_full()
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|v, _: &MouseDownEvent, _, cx| if v.can_back() { v.back(cx); cx.stop_propagation(); }))
+                .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|v, _: &MouseDownEvent, _, cx| if v.can_forward() { v.forward(cx); cx.stop_propagation(); }))
+                .child(header)
+                .child(body)
                 .into_any_element();
         }
 
@@ -961,20 +1966,128 @@ impl Render for DiskUsageView {
     }
 }
 
-impl DiskUsageView {
-    fn render_scanning(&self, p: &Palette) -> impl IntoElement {
-        let (entries, bytes) = self.progress;
-        let secs = self.started.elapsed().as_secs();
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(Icon::new(L::ChartPie).size(px(40.)).text_color(p.accent))
-            .child(div().text_color(p.text).child(t!("Disk kullanımı hesaplanıyor…")))
-            .child(div().text_sm().text_color(p.text_secondary).child(format!("{} {} · {} · {} s", count(entries), t!("öğe"), format::size(bytes), secs)))
-            .child(div().text_xs().text_color(p.text_tertiary).child(t!("Sekmeyi kapatmak taramayı durdurur")))
+
+
+const TL_LIST_MAX: usize = 1500;
+
+fn sorted_file_ids(t: &DiskTree, m: Metric) -> Vec<u32> {
+    let mut v: Vec<u32> = (0..t.len() as u32).filter(|&i| !t.is_dir(i)).collect();
+    v.sort_unstable_by(|&a, &b| t.weight(b, m).cmp(&t.weight(a, m)));
+    v
+}
+
+fn root_w_safe(t: &DiskTree, m: Metric) -> u64 {
+    t.weight(0, m).max(1)
+}
+
+fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
+    c.a = a;
+    c
+}
+
+fn share_pct2(part: u64, whole: u64) -> String {
+    if whole == 0 {
+        return "0.00%".to_string();
     }
+    format!("{:.2}%", part as f64 * 100.0 / whole as f64)
+}
+
+fn compute_file_stats(sizes: impl Iterator<Item = u64>) -> FileStats {
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    let mut s = FileStats::default();
+    for w in sizes {
+        s.files += 1;
+        if w >= GB {
+            s.over_1g.0 += 1;
+            s.over_1g.1 += w;
+        } else if w >= 500 * MB {
+            s.m500_1g.0 += 1;
+            s.m500_1g.1 += w;
+        } else if w >= 10 * MB {
+            s.m10_500.0 += 1;
+            s.m10_500.1 += w;
+        }
+    }
+    s
+}
+
+fn cmp_items(na: &str, wa: u64, nb: &str, wb: u64, by_size: bool, desc: bool) -> std::cmp::Ordering {
+    let ord = if by_size {
+        wa.cmp(&wb).then_with(|| na.to_lowercase().cmp(&nb.to_lowercase()))
+    } else {
+        na.to_lowercase().cmp(&nb.to_lowercase()).then_with(|| wb.cmp(&wa))
+    };
+    if desc { ord.reverse() } else { ord }
+}
+
+fn load_drives() -> Vec<(String, PathBuf, u64, u64)> {
+    rf_win::drives::visible_drives()
+        .into_iter()
+        .filter(|d| !matches!(d.kind, rf_win::drives::DriveKind::Network))
+        .map(|d| {
+            let name = crate::places::drive_name(&d);
+            let (free, total) = rf_win::drives::space_of(&d.root).unwrap_or((0, d.total));
+            (name, d.root, free, total)
+        })
+        .collect()
+}
+
+/// Preorder rows of child folders below `parent` that are expanded in `open` (explicit stack: no recursion on deep trees).
+fn collect_tree_children(t: &DiskTree, metric: Metric, open: &std::collections::BTreeSet<u32>, parent: u32, depth: usize, out: &mut Vec<(u32, usize)>) {
+    if !open.contains(&parent) {
+        return;
+    }
+    let kids: Vec<u32> = t.sorted_children(parent, metric).into_iter().filter(|&c| t.is_dir(c)).collect();
+    let mut stack: Vec<(u32, usize)> = kids.into_iter().rev().map(|id| (id, depth)).collect();
+    while let Some((id, d)) = stack.pop() {
+        out.push((id, d));
+        if open.contains(&id) {
+            let sub: Vec<u32> = t.sorted_children(id, metric).into_iter().filter(|&c| t.is_dir(c)).collect();
+            for c in sub.into_iter().rev() {
+                stack.push((c, d + 1));
+            }
+        }
+    }
+}
+
+/// Like collect_tree_children, but also includes `start` itself as the first row.
+fn collect_node_subtree(t: &DiskTree, metric: Metric, open: &std::collections::BTreeSet<u32>, start: u32, depth: usize) -> Vec<(u32, usize)> {
+    let mut out = vec![(start, depth)];
+    collect_tree_children(t, metric, open, start, depth + 1, &mut out);
+    out
+}
+
+fn summary_bucket(id: &'static str, label: String, cnt: u64, share: f32, total_files: u64, fill: Hsla, p: &Palette, filter: FileFilter, active: bool, cx: &mut Context<DiskUsageView>) -> gpui::AnyElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .on_click(cx.listener(move |v, _, _, cx| v.show_file_bucket(filter, cx)))
+        .flex_1()
+        .min_w_0()
+        .h(px(40.))
+        .relative()
+        .rounded(px(6.))
+        .overflow_hidden()
+        .bg(with_alpha(fill, if p.dark { 0.10 } else { 0.05 }))
+        .border_1()
+        .border_color(if active { p.accent } else { p.divider })
+        .child(div().absolute().left(px(0.)).top(px(0.)).bottom(px(0.)).w(relative(share.clamp(0.0, 1.0))).bg(fill))
+        .child(
+            h_flex()
+                .relative()
+                .size_full()
+                .px_2()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(p.text)
+                .child(div().max_w_full().overflow_hidden().text_ellipsis().child(label))
+                .child(div().flex_shrink_0().text_color(p.text_secondary).child(format!("{} [{}]", count(cnt), share_pct2(cnt, total_files)))),
+        )
+        .into_any_element()
 }
 
 /// Which of a folder label's size and share fit in `room` px after its name (widths in px, `gap` before each): the size when the
@@ -1019,5 +2132,56 @@ mod share_tests {
         assert_eq!(label_parts(20., 40., 20., 6., 66.), (true, false));
         assert_eq!(label_parts(20., 40., 20., 6., 65.), (false, false), "too short for both keeps the name");
         assert_eq!(label_parts(20., 40., f32::INFINITY, 6., 1000.), (true, false), "no share to show");
+    }
+}
+
+
+#[cfg(test)]
+mod tree_list_tests {
+    #[test]
+    fn two_decimal_shares_are_formatted() {
+        use super::share_pct2;
+        assert_eq!(share_pct2(5452, 10000), "54.52%");
+        assert_eq!(share_pct2(1, 3), "33.33%");
+        assert_eq!(share_pct2(100, 100), "100.00%");
+        assert_eq!(share_pct2(0, 0), "0.00%");
+    }
+
+    #[test]
+    fn file_filter_ranges_match_buckets() {
+        use super::FileFilter as F;
+        const MB: u64 = 1024 * 1024;
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert!(F::All.accepts(1));
+        assert!(F::Over1G.accepts(GB));
+        assert!(!F::Over1G.accepts(GB - 1));
+        assert!(F::M500To1G.accepts(500 * MB));
+        assert!(F::M500To1G.accepts(GB - 1));
+        assert!(!F::M500To1G.accepts(500 * MB - 1));
+        assert!(F::M10To500.accepts(10 * MB));
+        assert!(!F::M10To500.accepts(500 * MB));
+    }
+
+    #[test]
+    fn file_buckets_split_on_size_boundaries() {
+        use super::compute_file_stats;
+        const MB: u64 = 1024 * 1024;
+        const GB: u64 = 1024 * 1024 * 1024;
+        let s = compute_file_stats([2 * GB, 1 * GB, 700 * MB, 500 * MB, 50 * MB, 10 * MB, 5 * MB, 100].into_iter());
+        assert_eq!(s.files, 8);
+        assert_eq!(s.over_1g, (2, 3 * GB));
+        assert_eq!(s.m500_1g, (2, 1200 * MB));
+        assert_eq!(s.m10_500, (2, 60 * MB));
+        assert_eq!(s.over_1g.0 + s.m500_1g.0 + s.m10_500.0, 6);
+    }
+
+    #[test]
+    fn sort_comparator_orders_size_desc_and_name_asc() {
+        use super::cmp_items;
+        use std::cmp::Ordering as O;
+        assert_eq!(cmp_items("b", 200, "a", 100, true, true), O::Less);
+        assert_eq!(cmp_items("b", 100, "a", 100, true, true), O::Less);
+        assert_eq!(cmp_items("B", 10, "a", 5, false, false), O::Greater);
+        assert_eq!(cmp_items("a", 5, "B", 5, false, false), O::Less);
     }
 }

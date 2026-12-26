@@ -21683,5 +21683,101 @@
   "key": "Yeni bir dosya ya da klasör oluşturulunca adı seçili olarak hemen düzenlemeye açılır. Kapalıyken yeni öğe yalnızca seçilir.",
   "tr": "Yeni bir dosya ya da klasör oluşturulunca adı seçili olarak hemen düzenlemeye açılır. Kapalıyken yeni öğe yalnızca seçilir.",
   "en": "After creating a new file or folder, open its name for editing at once with the name selected. Off: the new item is only selected."
+ },
+ {
+   "id": "47c97e44",
+   "key": "Disk analizi",
+   "tr": "Disk analizi",
+   "en": "Disk analysis"
+ },
+ {
+   "id": "adb80415",
+   "key": "Boyut ağacı",
+   "tr": "Boyut ağacı",
+   "en": "Directory sizes"
+ },
+ {
+   "id": "4c5f11e9",
+   "key": "Kare harita",
+   "tr": "Kare harita",
+   "en": "Treemap"
+ },
+ {
+   "id": "97d582e5",
+   "key": "Tüm dosya boyutlarını hızla analiz et, alan payı bir bakışta",
+   "tr": "Tüm dosya boyutlarını hızla analiz et, alan payı bir bakışta",
+   "en": "Quickly analyze all file sizes and see space shares at a glance"
+ },
+ {
+   "id": "15774d57",
+   "key": "Şu an taranıyor:",
+   "tr": "Şu an taranıyor:",
+   "en": "Scanning:"
+ },
+ {
+   "id": "8b3c113a",
+   "key": "Taramayı iptal et",
+   "tr": "Taramayı iptal et",
+   "en": "Cancel scan"
+ },
+ {
+   "id": "c67a404e",
+   "key": "Tarama iptal edildi",
+   "tr": "Tarama iptal edildi",
+   "en": "Scan cancelled"
+ },
+ {
+   "id": "e8ef5e69",
+   "key": "Yeniden tara",
+   "tr": "Yeniden tara",
+   "en": "Scan again"
+ },
+ {
+   "id": "71f6de44",
+   "key": "Tarama tamamlandı, toplam {n} dosya",
+   "tr": "Tarama tamamlandı, toplam {n} dosya",
+   "en": "Scan complete, {n} files in total"
+ },
+ {
+   "id": "8de8c03c",
+   "key": "1 GB üzeri",
+   "tr": "1 GB üzeri",
+   "en": "Over 1 GB"
+ },
+ {
+   "id": "ade8ec33",
+   "key": "500 MB ile 1 GB arası",
+   "tr": "500 MB ile 1 GB arası",
+   "en": "500 MB to 1 GB"
+ },
+ {
+   "id": "66baff01",
+   "key": "10 MB ile 500 MB arası",
+   "tr": "10 MB ile 500 MB arası",
+   "en": "10 MB to 500 MB"
+ },
+ {
+   "id": "9405b199",
+   "key": "İstatistik",
+   "tr": "İstatistik",
+   "en": "Statistics"
+ },
+ {
+   "id": "a4d10008",
+   "key": "Kullanılan",
+   "tr": "Kullanılan",
+   "en": "Used"
+ },
+ {
+   "id": "d18be8e4",
+   "key": "Disk dosya tablosu okunuyor…",
+   "tr": "Disk dosya tablosu okunuyor…",
+   "en": "Reading disk file table…"
+ },
+ {
+   "id": "5391b5f2",
+   "key": "Detayları gör",
+   "tr": "Detayları gör",
+   "en": "View details"
  }
 ]

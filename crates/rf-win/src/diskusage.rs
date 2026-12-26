@@ -66,6 +66,8 @@ pub enum Metric {
 /// What the walk has found so far, readable from any thread while it runs.
 #[derive(Default)]
 pub struct Progress {
+    pub current: std::sync::Mutex<String>,
+    pub tick: AtomicU64,
     pub entries: AtomicU64,
     pub bytes: AtomicU64,
 }
@@ -290,6 +292,11 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
     }
     if lens.is_empty() {
         return;
+    }
+    if b.progress.tick.fetch_add(1, Ordering::Relaxed) % 32 == 0 {
+        if let Ok(mut g) = b.progress.current.try_lock() {
+            *g = dir.to_string_lossy().into_owned();
+        }
     }
     b.progress.entries.fetch_add(entries, Ordering::Relaxed);
     b.progress.bytes.fetch_add(bytes, Ordering::Relaxed);
@@ -749,6 +756,11 @@ impl DiskScan {
     }
 
     /// (entries, bytes) found so far.
+    /// The directory currently being walked (throttled, best effort, never blocks the UI on a busy walker).
+    pub fn current_path(&self) -> String {
+        self.progress.current.try_lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
     pub fn progress(&self) -> (u64, u64) {
         (self.progress.entries.load(Ordering::Relaxed), self.progress.bytes.load(Ordering::Relaxed))
     }
