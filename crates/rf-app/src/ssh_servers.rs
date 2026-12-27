@@ -2,7 +2,7 @@
 //! - 顶部多标签连接栏；左栏系统监控（CPU/内存/交换、进程占用、网络速率、磁盘可用/大小）；
 //! - 右上深色终端（非交互 PTY，但记忆工作目录 `cd`、翻历史、密码与服务器指纹确认）；
 //! - 右下 SFTP 文件表（文件名/大小/类型/修改时间/权限/用户用户组），支持双击进入目录、拖拽上传、下载/新建/重命名/删除；
-//! - 底部「文件 / 命令」页签可切到一键运维命令。
+//! - 底部「文件 / 命令」页签：命令页支持 FinalShell 风格自定义名称、参数模板与参数值代入（参数化运维命令）。
 //!
 //! 会话存在 `%LOCALAPPDATA%\rustyfiles\ssh_servers.json`。密码在 Windows 上用 DPAPI（`CryptProtectData`）加密为 `password_enc`
 //! 后落盘，不写明文；留空密码则走 SSH 密钥（`~/.ssh` / ssh-agent）。
@@ -25,6 +25,7 @@ use crate::prompt::{Body, Button, Kind};
 use crate::theme::{self, Palette};
 
 mod ssh_adv_views;
+mod ssh_quick;
 use ssh_adv_views::{AdvState, BottomTab};
 
 const FILE: &str = "ssh_servers.json";
@@ -1940,17 +1941,6 @@ const METRICS_SCRIPT: &str = concat!(
     "echo __M_DF__; df -hP 2>/dev/null\n"
 );
 
-const QUICK_COMMANDS: [(&str, &str, &str); 8] = [
-    ("磁盘使用", "df -h", "查看各挂载点的容量与占用比例"),
-    ("内存详情", "free -h", "查看内存与 Swap 使用情况"),
-    ("运行时长与负载", "uptime", "系统连续运行时间与 1/5/15 分钟负载"),
-    ("占用最高进程", "ps aux --sort=-%cpu | head -n 15", "按 CPU 占用排序前 15 个进程"),
-    ("监听端口", "ss -tlnp 2>/dev/null || netstat -tlnp", "查看正在监听 TCP 的端口与进程"),
-    ("失败的服务", "systemctl --failed --no-pager", "查看 systemd 中处于 failed 状态的服务"),
-    ("系统信息", "uname -a; cat /etc/os-release | head -n 4", "内核版本与发行版信息"),
-    ("家目录占用", "du -sh ~/* ~/.[!.]* 2>/dev/null | sort -h | tail -n 15", "家目录下各目录大小排行"),
-];
-
 // =============================================================================================
 // FinalShell 风格会话页（一个连接一个 Entity，切换标签不丢状态）
 // =============================================================================================
@@ -1977,6 +1967,7 @@ pub struct SessionPane {
     // 下方 SFTP 文件面板
     bottom_tab: BottomTab,
     adv: AdvState,
+    qc: ssh_quick::QuickState,
     remote_dir: String,
     entries: Vec<FsRow>,
     sel_file: Option<usize>,
@@ -2048,6 +2039,7 @@ impl SessionPane {
             prev_net: None,
             bottom_tab: BottomTab::Files,
             adv: AdvState::new(window, cx),
+            qc: ssh_quick::QuickState::new(window, cx),
             remote_dir: initial_dir.unwrap_or_else(|| "~".to_string()),
             entries: Vec::new(),
             sel_file: None,
@@ -2063,6 +2055,7 @@ impl SessionPane {
             _tasks: Vec::new(),
         };
         me.metrics.ip = me.server.host.clone();
+        me.qc_init_param_inputs(window, cx);
 
         // GPUI 会先匹配 Input 自身的 ctrl-a/c/v action（命中后 stop_propagation），
         // 普通 capture_key_down/on_key_down 收不到，因此用 keystroke interceptor 在 action 匹配前接管。
@@ -3448,44 +3441,7 @@ impl Render for SessionPane {
 
         let mut bottom_body = v_flex().w_full().min_h_0();
         if self.bottom_tab == BottomTab::Quick {
-            let mut qlist = v_flex().id("ssh-quick-list").p_2().gap_1().overflow_y_scroll();
-            for (i, (label, cmd, desc)) in QUICK_COMMANDS.iter().enumerate() {
-                let cmd_s = cmd.to_string();
-                qlist = qlist.child(
-                    h_flex()
-                        .id(format!("quick-cmd-{i}"))
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_1()
-                        .rounded(theme::RADIUS_SM)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.hover))
-                        .child(
-                            div()
-                                .w(px(120.))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.accent)
-                                .child(label.to_string()),
-                        )
-                        .child(
-                            div()
-                                .w(px(300.))
-                                .flex_shrink_0()
-                                .font_family("Cascadia Mono")
-                                .text_xs()
-                                .text_color(p.text)
-                                .child(cmd.to_string()),
-                        )
-                        .child(div().flex_1().min_w_0().text_xs().text_color(p.text_tertiary).child(desc.to_string()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.submit_command(cmd_s.clone(), window, cx);
-                        })),
-                );
-            }
-            bottom_body = bottom_body.child(tab_bar).child(div().flex_1().min_h_0().child(qlist));
+            bottom_body = bottom_body.child(tab_bar).child(self.render_quick_body(&p, window, cx));
         } else if self.bottom_tab == BottomTab::Files {
             // 路径栏 + 工具按钮
             let mut crumbs = h_flex().flex_1().min_w_0().items_center().gap_0p5().px_1().overflow_hidden();
