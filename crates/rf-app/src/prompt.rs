@@ -108,6 +108,7 @@ pub struct DialogView {
     /// (`None` before the first frame), and its height.
     anchor: Rc<Cell<Option<f32>>>,
     card_h: Rc<Cell<f32>>,
+    card_w: f32,
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
     surface: Popup,
@@ -179,6 +180,16 @@ pub fn show_with_checks(
 /// A dialog whose controls under the message are a view of the caller's ([`Body`]); its buttons read what they need from it.
 pub fn show_form(title: impl Into<SharedString>, message: Option<String>, body: MakeBody, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
     show_inner(title, message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, Some(body), None, window, cx)
+}
+
+/// Like [`show_form`], with a wider card than [`PLAIN_W`] for grids (e.g. a chmod permission matrix).
+pub fn show_form_sized(title: impl Into<SharedString>, message: Option<String>, width: f32, body: MakeBody, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
+    show_inner(title, message, None, false, false, Vec::new(), Vec::new(), buttons, None, None, Some(body), None, window, cx);
+    let view = cx.try_global::<Host>().and_then(|h| h.0.as_ref().map(|(_, v, _, _)| v.clone()));
+    if let Some(view) = view {
+        view.update(cx, |v, _| v.card_w = width);
+        window.refresh();
+    }
 }
 
 /// A plain notice with one button.
@@ -536,6 +547,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
             owner,
             anchor: Rc::new(Cell::new(None)),
             card_h: Rc::new(Cell::new(0.)),
+            card_w: PLAIN_W,
             glass: None,
             _glass_watch: None,
             surface: Popup::Card,
@@ -884,7 +896,7 @@ impl Render for DialogView {
             .child(
                 v_flex()
                     .relative()
-                    .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
+                    .w(px(if self.rich.is_some() { RICH_W } else { self.card_w }))
                     // in a small window the body scrolls and the buttons stay in sight
                     .when(held, |d| d.max_h(window.viewport_size().height - px(CARD_MARGIN)))
                     // a window of its own is no taller than the screen's free area: there too the body scrolls
@@ -977,14 +989,18 @@ fn fit_window(card: Bounds<Pixels>, keep_top: bool, window: &mut Window, cx: &mu
     let want = (f32::from(card.size.height) * k).round() as i32;
     let Some((r, _)) = rf_win::window::rect(hwnd) else { return false };
     let have = r[3] - r[1];
-    if want > 0 && (want - have).abs() > 1 {
+    let want_w = (f32::from(card.size.width) * k).round() as i32;
+    let cur_w = r[2] - r[0];
+    if want > 0 && want_w > 0 && ((want - have).abs() > 1 || (want_w - cur_w).abs() > 1) {
         let mut top = if keep_top { r[1] } else { r[1] + (have - want) / 2 };
+        let mut left = r[0] + (cur_w - want_w) / 2;
         if let Some(area) = window.display(cx).map(|d| d.visible_bounds()).filter(|_| cfg!(windows)) {
             top = kept_in(top as f32, want as f32, f32::from(area.top()) * k, f32::from(area.bottom()) * k).round() as i32;
+            left = kept_in(left as f32, want_w as f32, f32::from(area.left()) * k, f32::from(area.right()) * k).round() as i32;
         }
         // from a task, as `toggle_compact` does: GPUI drops a new size that comes while the app is borrowed, as it still is in a
         // deferred call
-        cx.spawn(async move |_| rf_win::window::place_quietly(hwnd, [r[0], top, r[2], top + want])).detach();
+        cx.spawn(async move |_| rf_win::window::place_quietly(hwnd, [left, top, left + want_w, top + want])).detach();
         return false;
     }
     true

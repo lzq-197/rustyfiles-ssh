@@ -18,7 +18,7 @@ use futures::channel::mpsc;
 use gpui::*;
 use rf_core::{EntryKind, format};
 use rf_ui::input::{InputEvent, InputState};
-use rf_ui::{Icon, IconName as L, h_flex, v_flex};
+use rf_ui::{FluentBuilder as _, Icon, IconName as L, h_flex, v_flex};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::prompt::{Body, Button, Kind};
@@ -420,6 +420,984 @@ impl Render for ServerForm {
 }
 
 // =============================================================================================
+// 权限与属主可视化编辑弹窗（chmod / chown）
+// =============================================================================================
+
+fn perm_chk(
+    id: impl Into<ElementId>,
+    text: &str,
+    on: bool,
+    enabled: bool,
+    p: &Palette,
+    handler: impl Fn(&mut PermForm, &mut Window, &mut Context<PermForm>) + 'static,
+    cx: &mut Context<PermForm>,
+) -> Stateful<Div> {
+    let mut box_el = div()
+        .size(px(16.))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if on { p.accent } else { p.border });
+    if on {
+        box_el = box_el.bg(p.accent).flex().items_center().justify_center().child(Icon::new(L::Check).size(px(11.)).text_color(p.accent_text));
+    } else {
+        box_el = box_el.bg(p.content_bg);
+    }
+    let row = h_flex()
+        .id(id)
+        .items_center()
+        .gap_1p5()
+        .px_1()
+        .py_0p5()
+        .rounded(px(4.))
+        .child(box_el);
+    let row = if text.is_empty() { row } else { row.child(div().text_xs().text_color(if enabled { p.text } else { p.text_tertiary }).child(text.to_string())) };
+    if enabled {
+        row.cursor_pointer().hover(|s| s.bg(p.hover)).on_click(cx.listener(move |this, _, window, cx| {
+            handler(this, window, cx);
+            cx.notify();
+        }))
+    } else {
+        row.opacity(0.55).cursor_default()
+    }
+}
+
+fn perm_btn(
+    id: impl Into<ElementId>,
+    label: &str,
+    primary: bool,
+    enabled: bool,
+    p: &Palette,
+    handler: impl Fn(&mut PermForm, &mut Window, &mut Context<PermForm>) + 'static,
+    cx: &mut Context<PermForm>,
+) -> Stateful<Div> {
+    let base = div()
+        .id(id)
+        .h(px(32.))
+        .px_4()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::RADIUS_SM)
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .border_1()
+        .when(primary, |d| d.bg(if enabled { p.accent } else { p.hover }).border_color(if enabled { p.accent } else { p.border }).text_color(if enabled { p.accent_text } else { p.text_tertiary }))
+        .when(!primary, |d| d.bg(p.content_bg).border_color(p.border).text_color(p.text))
+        .child(label.to_string());
+    if enabled {
+        base.cursor_pointer()
+            .when(primary, |d| d.hover(|s| s.opacity(0.9)))
+            .when(!primary, |d| d.hover(|s| s.bg(p.hover)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                handler(this, window, cx);
+                cx.notify();
+            }))
+    } else {
+        base.opacity(0.5).cursor_default()
+    }
+}
+
+struct PermForm {
+    server: Server,
+    pane: WeakEntity<SessionPane>,
+    file_name: String,
+    path: String,
+    type_char: char,
+    is_dir: bool,
+    is_link: bool,
+
+    bits: PermBits,
+    init_bits: PermBits,
+    octal_input: Entity<InputState>,
+    owner_input: Entity<InputState>,
+    group_input: Entity<InputState>,
+    init_owner: String,
+    init_group: String,
+
+    users: Vec<AccountItem>,
+    groups: Vec<AccountItem>,
+    accounts_loading: bool,
+    accounts_err: bool,
+    owner_open: bool,
+    group_open: bool,
+
+    recursive: bool,
+    confirm_recursive: bool,
+    applying: bool,
+    error: Option<(String, String, String)>,
+    dirty_perms: bool,
+    dirty_owner: bool,
+    dirty_group: bool,
+    syncing: bool,
+    focus: PermFocus,
+
+    _subs: Vec<Subscription>,
+    _tasks: Vec<Task<()>>,
+}
+
+impl PermForm {
+    fn new(server: Server, path: String, row: &FsRow, focus: PermFocus, pane: WeakEntity<SessionPane>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let type_char = row.perms.chars().next().unwrap_or(if row.is_dir { 'd' } else { '-' });
+        let init_bits = PermBits::from_ls_mode(&row.perms).unwrap_or_default();
+        let octal_input = cx.new(|cx| InputState::new(window, cx).placeholder("0755").default_value(init_bits.octal_str()));
+        let owner_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入或选择用户名 / UID").default_value(row.owner.clone()));
+        let group_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入或选择用户组 / GID").default_value(row.group.clone()));
+
+        let subs = vec![
+            cx.subscribe_in(&octal_input, window, |this: &mut Self, input, ev: &InputEvent, window, cx| {
+                if this.syncing || this.is_link {
+                    return;
+                }
+                match ev {
+                    InputEvent::Change => {
+                        let v = input.read(cx).value().to_string();
+                        if let Ok(b) = PermBits::from_octal(&v) {
+                            this.bits = b;
+                            this.dirty_perms = true;
+                        }
+                        this.confirm_recursive = false;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let v = input.read(cx).value().to_string();
+                        if let Ok(b) = PermBits::from_octal(&v) {
+                            this.bits = b;
+                            let s = b.octal_str();
+                            this.set_octal_text(&s, window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }),
+            cx.subscribe_in(&owner_input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
+                if this.syncing {
+                    return;
+                }
+                match ev {
+                    InputEvent::Change => {
+                        this.dirty_owner = true;
+                        this.confirm_recursive = false;
+                        this.owner_open = true;
+                        this.error = None;
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {
+                        if !this.applying {
+                            this.owner_open = true;
+                            this.group_open = false;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.owner_open = false;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }),
+            cx.subscribe_in(&group_input, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
+                if this.syncing {
+                    return;
+                }
+                match ev {
+                    InputEvent::Change => {
+                        this.dirty_group = true;
+                        this.confirm_recursive = false;
+                        this.group_open = true;
+                        this.error = None;
+                        cx.notify();
+                    }
+                    InputEvent::Focus => {
+                        if !this.applying {
+                            this.group_open = true;
+                            this.owner_open = false;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.group_open = false;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }),
+        ];
+
+        let mut me = Self {
+            server,
+            pane,
+            file_name: row.name.clone(),
+            path,
+            type_char,
+            is_dir: row.is_dir && !row.is_symlink,
+            is_link: row.is_symlink || type_char == 'l',
+            bits: init_bits,
+            init_bits,
+            octal_input,
+            owner_input,
+            group_input,
+            init_owner: row.owner.clone(),
+            init_group: row.group.clone(),
+            users: Vec::new(),
+            groups: Vec::new(),
+            accounts_loading: true,
+            accounts_err: false,
+            owner_open: false,
+            group_open: false,
+            recursive: false,
+            confirm_recursive: false,
+            applying: false,
+            error: None,
+            dirty_perms: false,
+            dirty_owner: false,
+            dirty_group: false,
+            syncing: false,
+            focus,
+            _subs: subs,
+            _tasks: Vec::new(),
+        };
+        me.fetch_meta(window, cx);
+        me
+    }
+
+    fn set_octal_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.syncing = true;
+        self.octal_input.update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
+        self.syncing = false;
+    }
+
+    fn set_account_text(&mut self, is_owner: bool, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.syncing = true;
+        let field = if is_owner { self.owner_input.clone() } else { self.group_input.clone() };
+        field.update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
+        self.syncing = false;
+    }
+
+    fn focus_primary_field(&self, window: &mut Window, cx: &mut App) {
+        if self.focus == PermFocus::Owner {
+            self.owner_input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.octal_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.octal_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.owner_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.group_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn fetch_meta(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let server = self.server.clone();
+        let script = perm_meta_script(&self.path);
+        let (tx, mut rx) = mpsc::unbounded::<Option<PermContext>>();
+        std::thread::Builder::new()
+            .name("rf-ssh-perm-meta".into())
+            .spawn(move || {
+                let res = run_exec(&server, &script).ok().and_then(|o| parse_perm_context(&o.stdout));
+                let _ = tx.unbounded_send(res);
+            })
+            .ok();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Some(res) = rx.next().await {
+                let _ = this.update_in(cx, |f, window, cx| {
+                    f.accounts_loading = false;
+                    match res {
+                        Some(ctx) => f.apply_meta(ctx, window, cx),
+                        None => f.accounts_err = true,
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn apply_meta(&mut self, ctx: PermContext, window: &mut Window, cx: &mut Context<Self>) {
+        self.users = ctx.users;
+        self.groups = ctx.groups;
+        if !self.dirty_perms && !self.is_link {
+            self.bits = ctx.bits;
+            self.init_bits = ctx.bits;
+            let s = self.bits.octal_str();
+            self.set_octal_text(&s, window, cx);
+        }
+        if !self.dirty_owner {
+            self.init_owner = ctx.owner.clone();
+            self.set_account_text(true, &ctx.owner, window, cx);
+        }
+        if !self.dirty_group {
+            self.init_group = ctx.group.clone();
+            self.set_account_text(false, &ctx.group, window, cx);
+        }
+        self.accounts_err = false;
+    }
+
+    fn toggle_bit(&mut self, which: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying || self.is_link {
+            return;
+        }
+        match which {
+            0 => self.bits.u_r = !self.bits.u_r,
+            1 => self.bits.u_w = !self.bits.u_w,
+            2 => self.bits.u_x = !self.bits.u_x,
+            3 => self.bits.g_r = !self.bits.g_r,
+            4 => self.bits.g_w = !self.bits.g_w,
+            5 => self.bits.g_x = !self.bits.g_x,
+            6 => self.bits.o_r = !self.bits.o_r,
+            7 => self.bits.o_w = !self.bits.o_w,
+            8 => self.bits.o_x = !self.bits.o_x,
+            9 => self.bits.suid = !self.bits.suid,
+            10 => self.bits.sgid = !self.bits.sgid,
+            _ => self.bits.sticky = !self.bits.sticky,
+        }
+        let s = self.bits.octal_str();
+        self.set_octal_text(&s, window, cx);
+        self.dirty_perms = true;
+        self.confirm_recursive = false;
+        self.error = None;
+    }
+
+    fn apply_preset(&mut self, preset: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying || self.is_link {
+            return;
+        }
+        if let Ok(b) = PermBits::from_octal(preset) {
+            self.bits = b;
+            self.set_octal_text(&b.octal_str(), window, cx);
+            self.dirty_perms = true;
+            self.confirm_recursive = false;
+            self.error = None;
+        }
+    }
+
+    fn reset_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.applying {
+            return;
+        }
+        self.bits = self.init_bits;
+        self.set_octal_text(&self.init_bits.octal_str(), window, cx);
+        self.set_account_text(true, &self.init_owner.clone(), window, cx);
+        self.set_account_text(false, &self.init_group.clone(), window, cx);
+        self.owner_open = false;
+        self.group_open = false;
+        self.recursive = false;
+        self.confirm_recursive = false;
+        self.error = None;
+        self.dirty_perms = false;
+        self.dirty_owner = false;
+        self.dirty_group = false;
+    }
+
+    fn current_plan(&self, cx: &App) -> Vec<(PermStepKind, String, String)> {
+        let new_octal = PermBits::from_octal(&self.octal_input.read(cx).value()).map(|b| b.octal_num()).unwrap_or(self.init_bits.octal_num());
+        let owner = self.owner_input.read(cx).value().to_string();
+        let group = self.group_input.read(cx).value().to_string();
+        build_apply_commands(&self.path, new_octal, self.init_bits.octal_num(), self.is_link, &owner, &group, &self.init_owner, &self.init_group, self.recursive)
+    }
+
+    fn validation_errors(&self, cx: &App) -> Vec<String> {
+        let mut errs = Vec::new();
+        if !self.is_link && PermBits::from_octal(&self.octal_input.read(cx).value()).is_err() {
+            errs.push("八进制权限格式不对，请输入 3-4 位 0-7 的数字（如 755、0755）。".to_string());
+        }
+        let owner = self.owner_input.read(cx).value().trim().to_string();
+        let group = self.group_input.read(cx).value().trim().to_string();
+        if !valid_account_name(&owner) {
+            errs.push("用户名不合法或为空：仅限字母/数字/_ . - @ 或数字 UID，不能以 - 开头，不能含空格或冒号。".to_string());
+        }
+        if !valid_account_name(&group) {
+            errs.push("用户组不合法或为空：仅限字母/数字/_ . - @ 或数字 GID，不能以 - 开头，不能含空格或冒号。".to_string());
+        }
+        errs
+    }
+
+    fn can_apply(&self, cx: &App) -> bool {
+        !self.applying && self.validation_errors(cx).is_empty() && !self.current_plan(cx).is_empty()
+    }
+
+    fn try_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_apply(cx) {
+            return;
+        }
+        if self.recursive && !self.confirm_recursive {
+            self.confirm_recursive = true;
+            self.error = None;
+            cx.notify();
+            return;
+        }
+        self.start_apply(window, cx);
+    }
+
+    fn start_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_apply(cx) {
+            return;
+        }
+        let cmds: Vec<(PermStepKind, String)> = self.current_plan(cx).into_iter().map(|(k, _, cmd)| (k, cmd)).collect();
+        self.applying = true;
+        self.confirm_recursive = false;
+        self.error = None;
+        self.owner_open = false;
+        self.group_open = false;
+        cx.notify();
+
+        let server = self.server.clone();
+        let (tx, mut rx) = mpsc::unbounded::<Vec<StepOutcome>>();
+        std::thread::Builder::new()
+            .name("rf-ssh-chmod".into())
+            .spawn(move || {
+                let mut out = Vec::new();
+                for (kind, cmd) in cmds {
+                    match run_exec(&server, &cmd) {
+                        Ok(o) => {
+                            let ok = o.status == 0;
+                            let detail = if ok {
+                                String::new()
+                            } else if o.stderr.trim().is_empty() {
+                                format!("命令退出码 {}（服务器无 stderr 输出）", o.status)
+                            } else {
+                                o.stderr.trim().to_string()
+                            };
+                            out.push(StepOutcome { kind, cmd, ok, detail });
+                            // If the first step was denied, running the next one would likely fail or leave a half-applied state.
+                            if !ok {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            out.push(StepOutcome { kind, cmd, ok: false, detail: format!("SSH 执行失败：{e}") });
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.unbounded_send(out);
+            })
+            .ok();
+
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Some(results) = rx.next().await {
+                let _ = this.update_in(cx, |f, window, cx| f.on_apply_done(results, window, cx));
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn on_apply_done(&mut self, results: Vec<StepOutcome>, window: &mut Window, cx: &mut Context<Self>) {
+        let all_ok = !results.is_empty() && results.iter().all(|r| r.ok);
+        let any_ok = results.iter().any(|r| r.ok);
+        if let Some(pane) = self.pane.upgrade() {
+            pane.update(cx, |v, cx| {
+                for r in &results {
+                    v.say(C_TERM_PROMPT, format!("$ {}", r.cmd));
+                    if r.ok {
+                        v.say(C_TERM_DIM, "  [退出码 0] 执行成功");
+                    } else {
+                        v.say(C_TERM_ERR, &r.detail);
+                    }
+                }
+                if all_ok {
+                    v.say(C_TERM_PROMPT, format!("已更新「{}」的权限/属主。", self.file_name));
+                } else {
+                    v.say(C_TERM_ERR, format!("「{}」权限/属主修改未全部成功（详见上方输出）。", self.file_name));
+                }
+                if all_ok || any_ok {
+                    v.refresh_files(window, cx);
+                }
+            });
+        }
+
+        if all_ok {
+            crate::prompt::close(window, cx);
+            return;
+        }
+
+        self.applying = false;
+        self.confirm_recursive = false;
+        let failed_titles: Vec<&str> = results
+            .iter()
+            .filter(|r| !r.ok)
+            .map(|r| match r.kind { PermStepKind::Chmod => "权限修改（chmod）", PermStepKind::Chown => "属主修改（chown）" })
+            .collect();
+        let title = if any_ok {
+            format!("部分成功：{} 失败（已刷新的列表反映服务器真实状态）", failed_titles.join("、"))
+        } else {
+            format!("{}失败，服务器未接受修改", failed_titles.join("、"))
+        };
+        let mut detail = results.iter().filter(|r| !r.ok).map(|r| r.detail.as_str()).collect::<Vec<_>>().join("\n");
+        if detail.chars().count() > 900 {
+            detail = format!("{}…\n（完整错误输出已打印到上方终端）", detail.chars().take(900).collect::<String>());
+        }
+        let low = detail.to_lowercase();
+        let mut hint = String::new();
+        if low.contains("operation not permitted") || low.contains("permission denied") {
+            hint.push_str(&format!(
+                "原因判断：当前 SSH 登录用户是「{}」。修改属主（chown）通常需要 root；修改权限（chmod）需是文件属主或 root。请换 root 会话重试。\n",
+                self.server.user
+            ));
+        } else if low.contains("invalid user") || low.contains("invalid group") || low.contains("unknown user") {
+            hint.push_str("原因判断：服务器上不存在你填写的用户名或用户组，请核对名称（也可直接填数字 UID/GID）。\n");
+        }
+        hint.push_str("你可以直接修改上方选项后再次点击「应用到服务器」，或点「重置」恢复初始值。");
+        self.error = Some((title, detail, hint));
+        cx.notify();
+    }
+
+    fn render_drop_list(&self, is_owner: bool, p: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (id, items, cur_val): (&str, &[AccountItem], String) = if is_owner {
+            ("perm-owner-dd", &self.users, self.owner_input.read(cx).value().to_string())
+        } else {
+            ("perm-group-dd", &self.groups, self.group_input.read(cx).value().to_string())
+        };
+        let q = cur_val.trim().to_lowercase();
+        let filtered: Vec<&AccountItem> = items
+            .iter()
+            .filter(|u| q.is_empty() || u.name.to_lowercase().contains(&q) || u.id.to_string().contains(&q))
+            .take(50)
+            .collect();
+
+        let mut list = v_flex().id(id).mt_1().max_h(px(152.)).overflow_y_scroll().border_1().border_color(p.border).rounded(theme::RADIUS_SM).bg(p.content_bg);
+        if self.accounts_loading {
+            list = list.child(div().px_2().py_1().text_xs().text_color(p.text_tertiary).child("正在从服务器读取账户列表…（也可直接输入）"));
+        } else if self.accounts_err || items.is_empty() {
+            list = list.child(div().px_2().py_1().text_xs().text_color(p.text_tertiary).child("未获取到账户列表，可直接在上方输入用户名 / 数字 ID"));
+        } else {
+            list = list.child(
+                h_flex()
+                    .id(if is_owner { "pick-restore-owner" } else { "pick-restore-group" })
+                    .h(px(26.))
+                    .px_2()
+                    .items_center()
+                    .justify_between()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(div().text_xs().text_color(p.accent).child(format!("↩ 恢复初始值：{}", if is_owner { &self.init_owner } else { &self.init_group })))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if is_owner {
+                            let v = this.init_owner.clone();
+                            this.set_account_text(true, &v, window, cx);
+                            this.dirty_owner = false;
+                            this.owner_open = false;
+                        } else {
+                            let v = this.init_group.clone();
+                            this.set_account_text(false, &v, window, cx);
+                            this.dirty_group = false;
+                            this.group_open = false;
+                        }
+                        this.error = None;
+                        cx.notify();
+                    })),
+            );
+            for (idx, item) in filtered.iter().enumerate() {
+                let name = item.name.clone();
+                let selected = cur_val.trim() == name;
+                list = list.child(
+                    h_flex()
+                        .id((if is_owner { "dd-user" } else { "dd-group" }, idx))
+                        .h(px(26.))
+                        .px_2()
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .bg(if selected { p.selection } else { p.content_bg })
+                        .hover(|s| s.bg(p.hover))
+                        .child(div().text_xs().font_family("Cascadia Mono").text_color(p.text).child(name.clone()))
+                        .child(div().text_xs().text_color(p.text_tertiary).child(if name == self.server.user { format!("{} · 登录用户", item.id) } else { format!("ID {}", item.id) }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_account_text(is_owner, &name, window, cx);
+                            if is_owner {
+                                this.dirty_owner = true;
+                                this.owner_open = false;
+                            } else {
+                                this.dirty_group = true;
+                                this.group_open = false;
+                            }
+                            this.confirm_recursive = false;
+                            this.error = None;
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        list
+    }
+
+    fn render_permissions_card(&self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let b = self.bits;
+        let octal_val = self.octal_input.read(cx).value().to_string();
+        let octal_ok = self.is_link || PermBits::from_octal(&octal_val).is_ok();
+
+        // Header row with live symbolic & numeric badges
+        let hdr = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("权限（chmod）"))
+                    .when(b != self.init_bits, |d| d.child(div().text_xs().text_color(p.accent).child("已修改"))),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(p.selection)
+                            .font_family("Cascadia Mono")
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent)
+                            .child(b.to_ls_mode(self.type_char)),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(p.hover)
+                            .font_family("Cascadia Mono")
+                            .text_xs()
+                            .text_color(p.text)
+                            .child(b.octal_str()),
+                    ),
+            );
+        let mut card = v_flex()
+            .w_full()
+            .p_3()
+            .gap_2()
+            .rounded(theme::RADIUS_SM)
+            .border_1()
+            .border_color(if self.focus == PermFocus::Perm { p.accent } else { p.border })
+            .bg(p.content_bg);
+        if self.is_link {
+            return card
+                .child(hdr)
+                .child(div().text_xs().text_color(p.text_secondary).child("符号链接（symlink）在 Linux 下的权限由目标文件决定（chmod 会作用于目标），这里只读；如需修改链接自身的属主，请在下方设置（自动带 -h）。"));
+        }
+
+        let mut matrix = v_flex().flex_1().min_w_0().gap_1();
+        matrix = matrix.child(
+            h_flex()
+                .items_center()
+                .child(div().w(px(88.)).text_xs().text_color(p.text_tertiary).child("角色"))
+                .child(div().w(px(62.)).text_xs().text_color(p.text_secondary).child("读 r (4)"))
+                .child(div().w(px(62.)).text_xs().text_color(p.text_secondary).child("写 w (2)"))
+                .child(div().w(px(62.)).text_xs().text_color(p.text_secondary).child("执行 x")),
+        );
+        let rows_def = [("所有者", 0), ("所属组", 3), ("其他用户", 6)];
+        for (ri, (label, base)) in rows_def.iter().enumerate() {
+            let mut r_el = h_flex().items_center().child(div().w(px(88.)).text_xs().font_weight(FontWeight::MEDIUM).child(label.to_string()));
+            for c in 0..3 {
+                let bit_idx = base + c;
+                let on = [b.u_r, b.u_w, b.u_x, b.g_r, b.g_w, b.g_x, b.o_r, b.o_w, b.o_x][bit_idx];
+                r_el = r_el.child(perm_chk(("perm-cell", bit_idx), "", on, !self.applying, p, move |this, w, cx| this.toggle_bit(bit_idx, w, cx), cx).w(px(62.)).justify_center());
+            }
+            let _ = ri;
+            matrix = matrix.child(r_el);
+        }
+
+        let cur_oct4 = PermBits::from_octal(&octal_val).map(|x| x.octal_str()).unwrap_or_default();
+        let presets = [("0755", "755 常用"), ("0644", "644 文件"), ("0700", "700 私有"), ("0600", "600 私钥"), ("1777", "1777 共享"), ("0777", "777 慎用")];
+        let mut preset_grid = div().w_full().mt_1().flex().flex_wrap().gap_1();
+        for (po, plabel) in presets {
+            let active = cur_oct4 == po;
+            let risk = po == "0777";
+            preset_grid = preset_grid.child(
+                div()
+                    .id(SharedString::from(format!("preset-{po}")))
+                    .h(px(23.))
+                    .px_1p5()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if active { p.accent } else { p.border })
+                    .bg(if active { p.accent } else { p.content_bg })
+                    .text_xs()
+                    .text_color(if active { p.accent_text } else if risk { rgb(0xd97706).into() } else { p.text })
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(p.accent))
+                    .child(plabel.to_string())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_preset(po, window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let oct_col = v_flex()
+            .w(px(182.))
+            .flex_shrink_0()
+            .pl_2()
+            .border_l_1()
+            .border_color(p.divider)
+            .gap_1()
+            .child(div().text_xs().text_color(p.text_secondary).child("八进制权限（3-4 位）"))
+            .child(crate::prompt::text_box(&self.octal_input, false, None, if octal_ok { p.accent } else { p.danger }, p))
+            .child(if octal_ok { div().text_xs().text_color(p.text_tertiary).child("与左侧勾选实时同步") } else { div().text_xs().text_color(p.danger).child("格式错误：0-7 数字") })
+            .child(preset_grid);
+
+        card = card.child(h_flex().w_full().items_start().gap_3().child(matrix).child(oct_col));
+
+        // Special bits row
+        let mut sp_row = h_flex().w_full().items_center().gap_2().flex_wrap().mt_1().child(div().text_xs().text_color(p.text_secondary).mr_1().child("特殊权限"));
+        for (idx, label, on) in [(9usize, "SUID (4)", b.suid), (10, "SGID (2)", b.sgid), (11, "Sticky (1)", b.sticky)] {
+            sp_row = sp_row.child(perm_chk(("perm-sp", idx), label, on, !self.applying, p, move |this, w, cx| this.toggle_bit(idx, w, cx), cx));
+        }
+        card = card.child(sp_row);
+
+        let is777 = PermBits::from_octal(&octal_val).map(|x| x.octal_num() == 0o777).unwrap_or(false);
+        card = card.child(div().text_xs().text_color(p.text_secondary).child(describe_perms_zh(b, self.is_dir)));
+        if is777 {
+            let amber: Hsla = rgb(0xd97706).into();
+            card = card.child(div().p_2().rounded(px(5.)).bg(amber.opacity(0.1)).text_xs().text_color(amber).child("提醒：0777 允许任何人读写执行，生产环境慎用（如仅为临时测试，改完建议恢复 755/644）。"));
+        }
+        let _ = window;
+        card
+    }
+
+    fn render_owner_field(&self, is_owner: bool, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let input = if is_owner { &self.owner_input } else { &self.group_input };
+        let val = input.read(cx).value().to_string();
+        let invalid = !val.trim().is_empty() && !valid_account_name(&val);
+        let open = if is_owner { self.owner_open } else { self.group_open };
+        let toggle_id = if is_owner { "owner-dd-toggle" } else { "group-dd-toggle" };
+        let suffix = div()
+            .id(toggle_id)
+            .w(px(24.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(p.text_secondary)
+            .hover(|s| s.text_color(p.accent))
+            .child(if open { "▴" } else { "▾" })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.applying {
+                    return;
+                }
+                if is_owner {
+                    this.owner_open = !this.owner_open;
+                    this.group_open = false;
+                } else {
+                    this.group_open = !this.group_open;
+                    this.owner_open = false;
+                }
+                cx.notify();
+            }))
+            .into_any_element();
+        let mut col = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .child(div().text_xs().text_color(p.text_secondary).child(if is_owner { "用户（Owner）" } else { "用户组（Group）" }))
+            .child(crate::prompt::text_box(input, false, Some(suffix), if invalid { p.danger } else { p.border }, p));
+        if open {
+            col = col.child(self.render_drop_list(is_owner, p, cx));
+        }
+        col
+    }
+}
+
+impl Render for PermForm {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        let plan = self.current_plan(cx);
+        let errs = self.validation_errors(cx);
+
+        let mut root = v_flex().w_full().gap_3();
+
+        // 权限卡
+        root = root.child(self.render_permissions_card(&p, window, cx));
+
+        // 属主卡
+        let owner_dirty = self.owner_input.read(cx).value().trim() != self.init_owner || self.group_input.read(cx).value().trim() != self.init_group;
+        let owner_title = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("属主与归属（chown）"))
+                    .when(owner_dirty, |d| d.child(div().text_xs().text_color(p.accent).child("属主将变更"))),
+            )
+            .child(
+                div()
+                    .id("owner-use-login")
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(p.accent)
+                    .hover(|s| s.underline())
+                    .child(format!("设为当前登录用户（{}）", self.server.user))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.applying {
+                            return;
+                        }
+                        let u = this.server.user.clone();
+                        this.set_account_text(true, &u, window, cx);
+                        this.set_account_text(false, &u.clone(), window, cx);
+                        this.dirty_owner = true;
+                        this.dirty_group = true;
+                        this.owner_open = false;
+                        this.group_open = false;
+                        this.confirm_recursive = false;
+                        this.error = None;
+                        cx.notify();
+                    })),
+            );
+        let mut owner_card = v_flex()
+            .w_full()
+            .p_3()
+            .gap_2()
+            .rounded(theme::RADIUS_SM)
+            .border_1()
+            .border_color(if self.focus == PermFocus::Owner { p.accent } else { p.border })
+            .bg(p.content_bg)
+            .child(owner_title)
+            .child(h_flex().w_full().items_start().gap_3().child(self.render_owner_field(true, &p, cx)).child(self.render_owner_field(false, &p, cx)));
+
+        if self.accounts_err && !self.accounts_loading {
+            owner_card = owner_card.child(div().text_xs().text_color(p.text_tertiary).child("提示：未能自动读取服务器账户列表（不影响手动输入名称或数字 UID/GID）。"));
+        }
+        if !errs.iter().any(|e| e.starts_with("用户名") || e.starts_with("用户组")) && !self.validation_errors(cx).iter().any(|e| e.starts_with("用户名") || e.starts_with("用户组")) {
+            owner_card = owner_card.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_tertiary)
+                    .child(format!("初始属主：{}:{} · 只下发发生变化的项，未改的一侧保持原值。", self.init_owner, self.init_group)),
+            );
+        }
+        for e in errs.iter().filter(|e| e.starts_with("用户名") || e.starts_with("用户组")) {
+            owner_card = owner_card.child(div().text_xs().text_color(p.danger).child(e.clone()));
+        }
+        root = root.child(owner_card);
+
+        // 递归区（仅目录显示）
+        if self.is_dir {
+            let amber: Hsla = rgb(0xd97706).into();
+            let mut rec = v_flex()
+                .w_full()
+                .p_2p5()
+                .rounded(theme::RADIUS_SM)
+                .border_1()
+                .border_color(p.border)
+                .bg(p.sidebar_bg)
+                .gap_1()
+                .child(perm_chk("perm-recursive", "递归应用到所有子目录和文件（-R）", self.recursive, !self.applying, &p, |this, _, _| {
+                    this.recursive = !this.recursive;
+                    this.confirm_recursive = false;
+                    this.error = None;
+                }, cx));
+            if self.recursive {
+                rec = rec.child(div().p_1p5().rounded(px(4.)).bg(amber.opacity(0.1)).text_xs().text_color(amber).child(format!("递归将批量修改 {} 下全部文件与子目录，应用前需二次确认。", self.path)));
+            }
+            root = root.child(rec);
+        }
+
+        // 命令预览
+        let pv_lines: AnyElement = if plan.is_empty() {
+            div().text_xs().text_color(rgb(C_TERM_DIM)).child(if !self.is_link && octal_invalid(&self.octal_input.read(cx).value()) { "（权限输入格式有误，修正后显示命令）" } else { "（尚未修改任何项；变更后这里会列出将自动下发的命令）" }).into_any_element()
+        } else {
+            v_flex()
+                .gap_1()
+                .children(plan.iter().map(|(_, _, cmd)| {
+                    h_flex().items_start().gap_2().child(div().text_xs().text_color(rgb(C_TERM_PROMPT)).child("$")).child(div().flex_1().min_w_0().text_xs().font_family("Cascadia Mono").text_color(rgb(C_TERM_TEXT)).child(cmd.clone()))
+                }))
+                .into_any_element()
+        };
+        root = root.child(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(div().text_xs().text_color(p.text_tertiary).child("将自动执行的 SSH 命令预览（只读，程序自动下发，无需手动敲命令）"))
+                .child(div().w_full().p_2p5().rounded(theme::RADIUS_SM).bg(rgb(C_TERM_BG)).child(pv_lines)),
+        );
+
+        // 错误回显
+        if let Some((title, detail, hint)) = &self.error {
+            let mut box_el = v_flex().w_full().p_2p5().gap_1().rounded(theme::RADIUS_SM).border_1().border_color(p.danger).bg(p.danger.opacity(0.08)).child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.danger).child(title.clone()));
+            for line in detail.lines() {
+                box_el = box_el.child(div().text_xs().font_family("Cascadia Mono").text_color(p.text).child(line.to_string()));
+            }
+            for hint_line in hint.lines() {
+                box_el = box_el.child(div().text_xs().text_color(p.text_secondary).child(hint_line.to_string()));
+            }
+            root = root.child(box_el);
+        }
+
+        // 二次确认条（在弹窗内完成，不叠第二个 prompt）
+        if self.confirm_recursive && !self.applying {
+            let amber: Hsla = rgb(0xd97706).into();
+            root = root.child(
+                v_flex()
+                    .w_full()
+                    .p_2p5()
+                    .gap_2()
+                    .rounded(theme::RADIUS_SM)
+                    .border_1()
+                    .border_color(amber)
+                    .bg(amber.opacity(0.08))
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("请确认：对目录 {} 及其全部子内容递归执行上面列出的命令？", self.path)))
+                    .child(div().text_xs().text_color(p.text_secondary).child("递归修改系统目录权限可能导致服务异常，且没有一键撤销。"))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap_2()
+                            .child(perm_btn("rec-cancel", "返回修改", false, true, &p, |this, _, cx| {
+                                this.confirm_recursive = false;
+                                cx.notify();
+                            }, cx))
+                            .child(perm_btn("rec-ok", "我已了解，确认递归执行", true, true, &p, |this, window, cx| this.start_apply(window, cx), cx)),
+                    ),
+            );
+        }
+
+        // 底部操作行（重置 + 状态 + 应用到服务器）
+        let can_go = self.can_apply(cx);
+        let status_text = if self.applying {
+            "正在通过 SSH 后台线程执行命令，请稍候…".to_string()
+        } else if !plan.is_empty() {
+            format!("将执行 {} 条命令（未改动的项自动跳过）", plan.len())
+        } else {
+            "未做修改".to_string()
+        };
+        let action_row = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .pt_1()
+            .child(div().text_xs().text_color(if !plan.is_empty() && !self.applying { p.accent } else { p.text_tertiary }).child(status_text))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(perm_btn("perm-reset", "重置", false, !self.applying, &p, |this, window, cx| this.reset_form(window, cx), cx))
+                    .child(perm_btn("perm-apply", if self.applying { "正在应用…" } else if self.recursive && !self.confirm_recursive { "应用到服务器…" } else { "应用到服务器" }, true, can_go && !self.confirm_recursive, &p, |this, window, cx| this.try_apply(window, cx), cx)),
+            );
+        root = root.child(action_row);
+
+        let _ = errs;
+        root
+    }
+}
+
+fn octal_invalid(s: &str) -> bool {
+    parse_octal_u16(s).is_none()
+}
+
+// =============================================================================================
 // 纯解析与命令拼装（可单测）
 // =============================================================================================
 
@@ -447,6 +1425,8 @@ struct FsRow {
     modified_ms: i64,
     perms: String,
     owner: String,
+    group: String,
+    is_symlink: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -627,7 +1607,9 @@ fn parse_ls_long_iso(text: &str) -> HashMap<String, (String, String, String, Str
         if mode.len() != 10 || !matches!(mode.as_bytes()[0], b'-' | b'd' | b'l') {
             continue;
         }
-        let name = it[7..].join(" ");
+        // ls prints symlinks as "link -> target"; strip the arrow part so the name matches the SFTP entry
+        let raw_name = it[7..].join(" ");
+        let name = if mode.starts_with('l') { raw_name.split(" -> ").next().unwrap_or("").to_string() } else { raw_name };
         if name.is_empty() {
             continue;
         }
@@ -645,21 +1627,284 @@ fn load_remote_dir(server: &Server, dir: &str) -> std::io::Result<Vec<FsRow>> {
         .into_iter()
         .map(|e| {
             let is_dir = matches!(e.kind, EntryKind::Dir);
-            let (perms, owner) = meta.get(e.name.as_ref()).map(|(m, o, _, _, _)| (m.clone(), o.clone())).unwrap_or_else(|| {
-                (if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" }.to_string(), server.user.clone())
+            let (perms, owner_full) = meta.get(e.name.as_ref()).map(|(m, o, _, _, _)| (m.clone(), o.clone())).unwrap_or_else(|| {
+                (if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" }.to_string(), format!("{}/{}", server.user, server.user))
             });
+            let (owner, group) = owner_full.rsplit_once('/').map(|(u, g)| (u.to_string(), g.to_string())).unwrap_or((owner_full, server.user.clone()));
+            let is_symlink = perms.starts_with('l');
             FsRow {
                 name: e.name.to_string(),
-                is_dir,
+                is_dir: is_dir && !is_symlink,
                 size: if is_dir { 0 } else { e.size },
                 modified_ms: e.modified_ms,
                 perms,
                 owner,
+                group,
+                is_symlink,
             }
         })
         .collect();
     rows.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(rows)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 可视化权限（chmod）与属主（chown）：纯解析与命令拼装，不依赖 GPUI，便于单元测试
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PermBits {
+    u_r: bool,
+    u_w: bool,
+    u_x: bool,
+    g_r: bool,
+    g_w: bool,
+    g_x: bool,
+    o_r: bool,
+    o_w: bool,
+    o_x: bool,
+    suid: bool,
+    sgid: bool,
+    sticky: bool,
+}
+
+fn parse_octal_u16(s: &str) -> Option<u16> {
+    let t = s.trim();
+    if !(t.len() == 3 || t.len() == 4) || !t.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
+    u16::from_str_radix(t, 8).ok()
+}
+
+impl PermBits {
+    /// 解析 ls/stat 的 10 位权限串（如 drwxr-xr-x、-rwsr-xr-t），兼容 s/S 与 t/T 特殊位。
+    fn from_ls_mode(mode10: &str) -> Option<Self> {
+        let c: Vec<char> = mode10.trim().chars().collect();
+        if c.len() != 10 {
+            return None;
+        }
+        Some(Self {
+            u_r: c[1] == 'r',
+            u_w: c[2] == 'w',
+            u_x: c[3] == 'x' || c[3] == 's',
+            g_r: c[4] == 'r',
+            g_w: c[5] == 'w',
+            g_x: c[6] == 'x' || c[6] == 's',
+            o_r: c[7] == 'r',
+            o_w: c[8] == 'w',
+            o_x: c[9] == 'x' || c[9] == 't',
+            suid: c[3] == 's' || c[3] == 'S',
+            sgid: c[6] == 's' || c[6] == 'S',
+            sticky: c[9] == 't' || c[9] == 'T',
+        })
+    }
+
+    /// 接受 3 位（755）或 4 位（0755/4755）八进制输入。
+    fn from_octal(s: &str) -> Result<Self, String> {
+        let n = parse_octal_u16(s).ok_or_else(|| "需为 3-4 位八进制数字（0-7）".to_string())?;
+        let d_u = ((n >> 6) & 7) as u8;
+        let d_g = ((n >> 3) & 7) as u8;
+        let d_o = (n & 7) as u8;
+        let sp = (n >> 9) as u8;
+        Ok(Self {
+            u_r: d_u & 4 != 0, u_w: d_u & 2 != 0, u_x: d_u & 1 != 0,
+            g_r: d_g & 4 != 0, g_w: d_g & 2 != 0, g_x: d_g & 1 != 0,
+            o_r: d_o & 4 != 0, o_w: d_o & 2 != 0, o_x: d_o & 1 != 0,
+            suid: sp & 4 != 0, sgid: sp & 2 != 0, sticky: sp & 1 != 0,
+        })
+    }
+
+    fn octal_num(self) -> u16 {
+        let d = |r: bool, w: bool, x: bool| ((r as u16) * 4) | ((w as u16) * 2) | (x as u16);
+        ((self.suid as u16) * 4 | (self.sgid as u16) * 2 | (self.sticky as u16)) << 9
+            | (d(self.u_r, self.u_w, self.u_x) << 6)
+            | (d(self.g_r, self.g_w, self.g_x) << 3)
+            | d(self.o_r, self.o_w, self.o_x)
+    }
+
+    fn octal_str(self) -> String {
+        format!("{:04o}", self.octal_num())
+    }
+
+    fn to_ls_mode(self, type_char: char) -> String {
+        let ux = if self.u_x { if self.suid { 's' } else { 'x' } } else if self.suid { 'S' } else { '-' };
+        let gx = if self.g_x { if self.sgid { 's' } else { 'x' } } else if self.sgid { 'S' } else { '-' };
+        let ox = if self.o_x { if self.sticky { 't' } else { 'x' } } else if self.sticky { 'T' } else { '-' };
+        format!(
+            "{type_char}{}{}{ux}{}{}{gx}{}{}{ox}",
+            if self.u_r { 'r' } else { '-' },
+            if self.u_w { 'w' } else { '-' },
+            if self.g_r { 'r' } else { '-' },
+            if self.g_w { 'w' } else { '-' },
+            if self.o_r { 'r' } else { '-' },
+            if self.o_w { 'w' } else { '-' },
+        )
+    }
+}
+
+fn describe_perms_zh(bits: PermBits, is_dir: bool) -> String {
+    let x_word = if is_dir { "进入" } else { "执行" };
+    let desc = |r: bool, w: bool, x: bool| {
+        let mut v = Vec::new();
+        if r { v.push("读"); }
+        if w { v.push("写"); }
+        if x { v.push(x_word); }
+        if v.is_empty() { "无权限".to_string() } else { format!("可{}", v.join("/")) }
+    };
+    let mut extra = String::new();
+    if bits.suid { extra.push_str(" 已开启 SUID（运行程序时以文件属主身份执行）。"); }
+    if bits.sgid { extra.push_str(" 已开启 SGID（目录内新建文件继承所属组）。"); }
+    if bits.sticky { extra.push_str(" 已开启 Sticky 粘滞位（目录内仅文件属主可删除自己的文件）。"); }
+    format!(
+        "所有者：{}；所属组：{}；其他用户：{}。{}",
+        desc(bits.u_r, bits.u_w, bits.u_x),
+        desc(bits.g_r, bits.g_w, bits.g_x),
+        desc(bits.o_r, bits.o_w, bits.o_x),
+        extra
+    )
+}
+
+/// 账户名或数字 UID/GID 白名单：拒绝冒号、空格、引号和 shell 元字符，且不允许以 '-' 开头。
+fn valid_account_name(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 32 || t.starts_with('-') {
+        return false;
+    }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let mut it = t.chars();
+    matches!(it.next(), Some(c) if c.is_ascii_alphanumeric() || c == '_')
+        && it.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '@'))
+}
+
+fn build_chmod_cmd(path: &str, octal: u16, recursive: bool) -> String {
+    let flag = if recursive { "-R " } else { "" };
+    format!("chmod {flag}{octal:04o} -- {}", shell_quote(path))
+}
+
+fn build_chown_cmd(path: &str, owner: &str, group: &str, owner_changed: bool, group_changed: bool, recursive: bool, is_symlink: bool) -> Option<String> {
+    if !owner_changed && !group_changed {
+        return None;
+    }
+    // Always pass both user and group as one single-quoted token (works on GNU and BusyBox alike); -h keeps symlink targets untouched.
+    let target = shell_quote(&format!("{}:{}", owner.trim(), group.trim()));
+    let mut flags = String::new();
+    if is_symlink {
+        flags.push_str("-h ");
+    }
+    if recursive {
+        flags.push_str("-R ");
+    }
+    Some(format!("chown {flags}{target} -- {}", shell_quote(path)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermStepKind {
+    Chmod,
+    Chown,
+}
+
+/// 仅对发生变化的项生成命令；返回 (步骤类型, 中文简短描述, 完整 shell 命令)。
+#[allow(clippy::too_many_arguments)]
+fn build_apply_commands(
+    path: &str,
+    new_octal: u16,
+    init_octal: u16,
+    is_link: bool,
+    owner_cur: &str,
+    group_cur: &str,
+    init_owner: &str,
+    init_group: &str,
+    recursive: bool,
+) -> Vec<(PermStepKind, String, String)> {
+    let mut out = Vec::new();
+    if !is_link && new_octal != init_octal {
+        out.push((PermStepKind::Chmod, format!("权限 {new_octal:04o}"), build_chmod_cmd(path, new_octal, recursive)));
+    }
+    let oc = owner_cur.trim() != init_owner;
+    let gc = group_cur.trim() != init_group;
+    if let Some(cmd) = build_chown_cmd(path, owner_cur, group_cur, oc, gc, recursive, is_link) {
+        let label = format!("属主 {}:{}", owner_cur.trim(), group_cur.trim());
+        out.push((PermStepKind::Chown, label, cmd));
+    }
+    out
+}
+
+struct StepOutcome {
+    kind: PermStepKind,
+    cmd: String,
+    ok: bool,
+    detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PermFocus {
+    All,
+    Perm,
+    Owner,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AccountItem {
+    name: String,
+    id: u32,
+}
+
+struct PermContext {
+    bits: PermBits,
+    owner: String,
+    group: String,
+    users: Vec<AccountItem>,
+    groups: Vec<AccountItem>,
+}
+
+fn perm_section<'a>(norm_text: &'a str, tag: &str) -> Vec<&'a str> {
+    let marker = format!("{tag}\n");
+    let Some(start) = norm_text.find(&marker).map(|i| i + marker.len()) else { return Vec::new() };
+    let rest = &norm_text[start..];
+    let end = rest.find("\n__P_").map(|i| i + 1).unwrap_or(rest.len());
+    rest[..end].lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect()
+}
+
+/// 一次性拉取精确 stat（避免 ls 解析文件名/链接偏差）与服务器用户、用户组列表。
+fn perm_meta_script(path: &str) -> String {
+    format!(
+        "printf '__P_STAT__\\n'\nstat -c '%A|%U|%G' -- {} 2>/dev/null\nprintf '__P_PASSWD__\\n'\n(getent passwd 2>/dev/null || cat /etc/passwd 2>/dev/null) | cut -d: -f1,3\nprintf '__P_GROUP__\\n'\n(getent group 2>/dev/null || cat /etc/group 2>/dev/null) | cut -d: -f1,3\n",
+        shell_quote(path)
+    )
+}
+
+fn parse_perm_context(text: &str) -> Option<PermContext> {
+    let norm = text.replace("\r\n", "\n");
+    let stat_first = perm_section(&norm, "__P_STAT__").into_iter().next()?;
+    let (mode_s, rest) = stat_first.split_once('|')?;
+    let (owner, group) = rest.split_once('|')?;
+    let bits = PermBits::from_ls_mode(mode_s)?;
+
+    let mut users: Vec<AccountItem> = Vec::new();
+    for l in perm_section(&norm, "__P_PASSWD__") {
+        if let Some((n, id_s)) = l.split_once(':') {
+            let n = n.trim();
+            if let Ok(id) = id_s.trim().parse::<u32>() && !n.is_empty() && !users.iter().any(|u| u.name == n) {
+                users.push(AccountItem { name: n.to_string(), id });
+            }
+        }
+    }
+    users.sort_by_key(|u| (u.name != "root", u.id));
+
+    let mut groups: Vec<AccountItem> = Vec::new();
+    for l in perm_section(&norm, "__P_GROUP__") {
+        if let Some((n, id_s)) = l.split_once(':') {
+            let n = n.trim();
+            if let Ok(id) = id_s.trim().parse::<u32>() && !n.is_empty() && !groups.iter().any(|g| g.name == n) {
+                groups.push(AccountItem { name: n.to_string(), id });
+            }
+        }
+    }
+    groups.sort_by_key(|g| (g.name != "root", g.id));
+
+    Some(PermContext { bits, owner: owner.trim().to_string(), group: group.trim().to_string(), users, groups })
 }
 
 /// 把脚本包上「进入记忆目录 + 末尾打印退出码和 PWD 标记」，让普通 exec 也能像终端一样记住 `cd`。
@@ -1413,6 +2658,92 @@ impl SessionPane {
             });
         });
         self._tasks.push(task);
+    }
+
+    fn open_perm_dialog(&mut self, focus: PermFocus, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.entries.get(idx).cloned() else { return };
+        self.sel_file = Some(idx);
+        cx.notify();
+        // Shell commands need an absolute path (single-quoted '~' is not expanded by sh).
+        let dir = if self.remote_dir.starts_with('/') {
+            self.remote_dir.clone()
+        } else if self.cwd.starts_with('/') {
+            self.cwd.clone()
+        } else {
+            self.home_dir_hint()
+        };
+        let path = join_remote(&dir, &row.name);
+        let msg_path = path.clone();
+        let pane = cx.entity().downgrade();
+        let server = self.server.clone();
+        let body: crate::prompt::MakeBody = Box::new(move |_, window, cx| {
+            let view = cx.new(|cx| PermForm::new(server, path, &row, focus, pane, window, cx));
+            let view_keys = view.clone();
+            let view_enter = view.clone();
+            Body {
+                view: view.into(),
+                has_keys: std::rc::Rc::new(move |window, cx| view_keys.read(cx).any_input_focused(window, cx)),
+                enter: std::rc::Rc::new(move |_, window, cx| {
+                    view_enter.update(cx, |f, cx| f.focus_primary_field(window, cx));
+                }),
+            }
+        });
+        crate::prompt::show_form_sized("权限与属主", Some(msg_path), 590.0, body, vec![Button::cancel()], window, cx);
+    }
+
+    fn open_perm_for_selected(&mut self, focus: PermFocus, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.sel_file {
+            self.open_perm_dialog(focus, i, window, cx);
+        } else {
+            self.say(C_TERM_INFO, "请先在下方文件列表选中一个文件或文件夹（也可直接点击该行的权限或用户/用户组）。");
+            cx.notify();
+        }
+    }
+
+    fn file_context_menu(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx >= self.entries.len() {
+            return;
+        }
+        self.sel_file = Some(idx);
+        let is_dir = self.entries[idx].is_dir && !self.entries[idx].is_symlink;
+        let name = self.entries[idx].name.clone();
+        cx.notify();
+        let me = cx.entity().downgrade();
+
+        let mut items = Vec::new();
+        let me_all = me.clone();
+        items.push(crate::fluent_menu::Item::action("权限与属主…", crate::fluent_menu::MenuIcon::Lucide(L::ShieldCheck), move |window, cx| {
+            let _ = me_all.update(cx, |v, cx| v.open_perm_dialog(PermFocus::All, idx, window, cx));
+        }));
+        let me_perm = me.clone();
+        items.push(crate::fluent_menu::Item::action("修改权限（chmod）", crate::fluent_menu::MenuIcon::Lucide(L::Lock), move |window, cx| {
+            let _ = me_perm.update(cx, |v, cx| v.open_perm_dialog(PermFocus::Perm, idx, window, cx));
+        }));
+        let me_own = me.clone();
+        items.push(crate::fluent_menu::Item::action("修改用户/用户组（chown）", crate::fluent_menu::MenuIcon::Lucide(L::Pencil), move |window, cx| {
+            let _ = me_own.update(cx, |v, cx| v.open_perm_dialog(PermFocus::Owner, idx, window, cx));
+        }));
+        items.push(crate::fluent_menu::Item::Separator);
+        let me_act = me.clone();
+        if is_dir {
+            let name_open = name.clone();
+            items.push(crate::fluent_menu::Item::action("进入目录", crate::fluent_menu::MenuIcon::Lucide(L::FolderOpen), move |window, cx| {
+                let _ = me_act.update(cx, |v, cx| v.enter_subdir(&name_open, window, cx));
+            }));
+        }
+        let me_dl = me.clone();
+        items.push(crate::fluent_menu::Item::action("下载", crate::fluent_menu::MenuIcon::Lucide(L::Download), move |window, cx| {
+            let _ = me_dl.update(cx, |v, cx| v.download_selected(window, cx));
+        }));
+        let me_ren = me.clone();
+        items.push(crate::fluent_menu::Item::action("重命名", crate::fluent_menu::MenuIcon::Lucide(L::Pencil), move |window, cx| {
+            let _ = me_ren.update(cx, |v, cx| v.rename_selected(window, cx));
+        }));
+        items.push(crate::fluent_menu::Item::Separator);
+        items.push(crate::fluent_menu::Item::action("删除", crate::fluent_menu::MenuIcon::Lucide(L::Trash), move |window, cx| {
+            let _ = me.update(cx, |v, cx| v.delete_selected(window, cx));
+        }));
+        crate::fluent_menu::show(crate::fluent_menu::Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
     fn open_in_main_window(&self, cx: &mut App) {
@@ -2197,6 +3528,7 @@ impl Render for SessionPane {
                 .child(icon_btn("fs-download", L::Download, "下载选中项到本机", &p).on_click(cx.listener(|this, _, window, cx| this.download_selected(window, cx))))
                 .child(icon_btn("fs-mkdir", L::FolderPlus, "新建远程文件夹", &p).on_click(cx.listener(|this, _, window, cx| this.mkdir_prompt(window, cx))))
                 .child(icon_btn("fs-rename", L::Pencil, "重命名选中项", &p).on_click(cx.listener(|this, _, window, cx| this.rename_selected(window, cx))))
+                .child(icon_btn("fs-perm", L::ShieldCheck, "可视化修改选中项权限与属主", &p).on_click(cx.listener(|this, _, window, cx| this.open_perm_for_selected(PermFocus::All, window, cx))))
                 .child(icon_btn("fs-del", L::Trash, "删除选中项", &p).on_click(cx.listener(|this, _, window, cx| this.delete_selected(window, cx))));
 
             // 左侧目录树（常用路径 + 当前目录子文件夹）
@@ -2260,8 +3592,8 @@ impl Render for SessionPane {
                 .child(div().w(px(82.)).flex_shrink_0().child("大小"))
                 .child(div().w(px(78.)).flex_shrink_0().child("类型"))
                 .child(div().w(px(146.)).flex_shrink_0().child("修改时间"))
-                .child(div().w(px(96.)).flex_shrink_0().child("权限"))
-                .child(div().w(px(120.)).flex_shrink_0().child("用户/用户组"));
+                .child(div().w(px(116.)).flex_shrink_0().child("权限"))
+                .child(div().w(px(146.)).flex_shrink_0().child("用户/用户组"));
 
             let mut rows_el = v_flex().gap_0p5();
             for (i, row) in self.entries.iter().enumerate() {
@@ -2276,6 +3608,10 @@ impl Render for SessionPane {
                     if ext.is_empty() { "文件".to_string() } else { ext }
                 };
                 let mtime_txt = if row.modified_ms > 0 { format::datetime(row.modified_ms) } else { "-".to_string() };
+                let perms_txt = row.perms.clone();
+                let is_symlink = row.is_symlink;
+                let owner_txt = if row.group.is_empty() { row.owner.clone() } else { format!("{}:{}", row.owner, row.group) };
+                let owner_tip = owner_txt.clone();
                 rows_el = rows_el.child(
                     div()
                         .id(("fs-row", i))
@@ -2300,6 +3636,7 @@ impl Render for SessionPane {
                             }
                             cx.notify();
                         }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, window, cx| this.file_context_menu(i, window, cx)))
                         .child(
                             h_flex()
                                 .flex_1()
@@ -2312,8 +3649,63 @@ impl Render for SessionPane {
                         .child(div().w(px(82.)).flex_shrink_0().text_xs().text_color(p.text_secondary).child(size_txt))
                         .child(div().w(px(78.)).flex_shrink_0().text_xs().text_color(p.text_secondary).child(type_txt))
                         .child(div().w(px(146.)).flex_shrink_0().text_xs().text_color(p.text_secondary).child(mtime_txt))
-                        .child(div().w(px(96.)).flex_shrink_0().font_family("Cascadia Mono").text_xs().text_color(p.text_secondary).child(row.perms.clone()))
-                        .child(div().w(px(120.)).flex_shrink_0().text_xs().text_color(p.text_secondary).overflow_hidden().whitespace_nowrap().child(row.owner.clone())),
+                        .child(
+                            div().w(px(116.)).flex_shrink_0().flex().items_center().child(
+                                if is_symlink {
+                                    div()
+                                        .id(("fs-perm", i))
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .font_family("Cascadia Mono")
+                                        .text_xs()
+                                        .text_color(p.text_tertiary)
+                                        .tooltip(move |_, cx| rf_ui::tooltip::text("符号链接权限由目标文件决定，不可直接修改；可点击右侧属主格修改属主", cx))
+                                        .child(perms_txt)
+                                } else {
+                                    div()
+                                        .id(("fs-perm", i))
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .font_family("Cascadia Mono")
+                                        .text_xs()
+                                        .bg(p.accent.opacity(0.1))
+                                        .text_color(p.accent)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.accent.opacity(0.2)))
+                                        .tooltip(move |_, cx| rf_ui::tooltip::text("点击可视化修改权限（chmod）", cx))
+                                        .child(perms_txt)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_perm_dialog(PermFocus::Perm, i, window, cx);
+                                        }))
+                                },
+                            ),
+                        )
+                        .child(
+                            div().w(px(146.)).flex_shrink_0().min_w_0().flex().items_center().child(
+                                div()
+                                    .id(("fs-owner", i))
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .max_w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .rounded(px(4.))
+                                    .text_xs()
+                                    .bg(p.accent.opacity(0.1))
+                                    .text_color(p.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(p.accent.opacity(0.2)))
+                                    .tooltip(move |_, cx| rf_ui::tooltip::text(format!("{owner_tip} · 点击可视化修改用户/用户组（chown）"), cx))
+                                    .child(owner_txt)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_perm_dialog(PermFocus::Owner, i, window, cx);
+                                    })),
+                            ),
+                        ),
                 );
             }
             if self.entries.is_empty() && !self.fs_busy {
@@ -2848,7 +4240,7 @@ impl Render for SshWindow {
             root = root.child(div().absolute().top(theme::TITLEBAR_H + px(38.)).left(px(8.)).child(menu));
         }
 
-        root.children(crate::prompt::current(window, cx))
+        root.children(crate::fluent_menu::current(window, cx)).children(crate::prompt::current(window, cx))
     }
 }
 
@@ -3053,6 +4445,93 @@ mod tests {
         assert_eq!(canonical_dir_str("~", "/home/tester"), "/home/tester");
         assert_eq!(parent_remote("/home/tester"), "/home");
         assert_eq!(parent_remote("/"), "/");
+    }
+
+    use super::{PermBits, build_apply_commands, build_chmod_cmd, build_chown_cmd, parse_perm_context, shell_quote, valid_account_name};
+    use super::PermStepKind;
+
+    #[test]
+    fn perm_bits_roundtrip_including_special_bits() {
+        for s in ["drwxr-xr-x", "-rwsr-xr-x", "-rwxr-sr-x", "-rwxr-xr-t", "-rwSr--r--", "drwxrwxrwt", "drwxrwxrwT", "----------"] {
+            let b = PermBits::from_ls_mode(s).unwrap_or_else(|| panic!("parse failed: {s}"));
+            assert_eq!(b.to_ls_mode(s.chars().next().unwrap()), s, "roundtrip failed for {s}");
+        }
+        let b = PermBits::from_ls_mode("-rwsr-sr-t").unwrap();
+        assert_eq!(b.octal_str(), "7755");
+    }
+
+    #[test]
+    fn perm_octal_accepts_three_or_four_digits_only() {
+        assert_eq!(PermBits::from_octal("755").unwrap(), PermBits::from_octal("0755").unwrap());
+        assert_eq!(PermBits::from_octal(" 4755 ").unwrap().octal_num(), 0o4755);
+        for bad in ["999", "88", "8888", "12345", "abc", "", "755 ", "-1"] {
+            if bad == "755 " {
+                assert!(PermBits::from_octal(bad).is_ok(), "trailing space is trimmed");
+            } else {
+                assert!(PermBits::from_octal(bad).is_err(), "should reject {bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn account_name_validation_blocks_injection() {
+        for ok in ["root", "www-data", "test.user", "1001", "a@b_c", "_daemon"] {
+            assert!(valid_account_name(ok), "should accept {ok}");
+        }
+        for bad in ["", " ", "root:x", "a b", "a;b", "a'b", "-R", "$(id)", "user|sh"] {
+            assert!(!valid_account_name(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn permission_command_building_quotes_paths_and_flags() {
+        let p = "/tmp/my app'x";
+        let q = shell_quote(p);
+        assert_eq!(q, "'/tmp/my app'\\''x'");
+        assert_eq!(build_chmod_cmd(p, 0o755, false), format!("chmod 0755 -- {q}"));
+        assert_eq!(build_chmod_cmd(p, 0o4755, true), format!("chmod -R 4755 -- {q}"));
+        // symlink chown must carry -h so target file ownership is untouched
+        let ch = build_chown_cmd(p, "www-data", "nginx", true, true, false, true).unwrap();
+        assert_eq!(ch, format!("chown -h 'www-data:nginx' -- {q}"));
+        assert!(build_chown_cmd(p, "root", "root", false, false, false, false).is_none());
+
+        // only changed sides emit commands
+        let none = build_apply_commands(p, 0o755, 0o755, false, "root", "root", "root", "root", false);
+        assert!(none.is_empty());
+        let perm_only = build_apply_commands(p, 0o700, 0o755, false, "root", "root", "root", "root", false);
+        assert_eq!(perm_only.len(), 1);
+        assert_eq!(perm_only[0].0, PermStepKind::Chmod);
+        let group_only = build_apply_commands(p, 0o755, 0o755, false, "root", "www-data", "root", "root", false);
+        assert_eq!(group_only.len(), 1);
+        assert_eq!(group_only[0].0, PermStepKind::Chown);
+        assert!(group_only[0].2.contains("'root:www-data'"));
+
+        // symlinks never emit chmod
+        let link_only = build_apply_commands(p, 0o777, 0o777, true, "root", "root", "tester", "tester", false);
+        assert_eq!(link_only.len(), 1);
+        assert_eq!(link_only[0].0, PermStepKind::Chown);
+        assert!(link_only[0].2.starts_with("chown -h "));
+    }
+
+    #[test]
+    fn parse_perm_context_reads_sections_with_crlf() {
+        let text = "__P_STAT__\r\ndrwxr-xr-x|root|root\r\n__P_PASSWD__\r\ndaemon:1\r\nroot:0\r\ntester:1000\r\nroot:0\r\nwww-data:33\r\n__P_GROUP__\r\nroot:0\r\nwww-data:33\r\ntester:1000\r\n";
+        let ctx = parse_perm_context(text).unwrap();
+        assert_eq!(ctx.owner, "root");
+        assert_eq!(ctx.group, "root");
+        assert_eq!(ctx.bits.octal_str(), "0755");
+        assert_eq!(ctx.users.len(), 4);
+        assert_eq!(ctx.users[0].name, "root");
+        assert_eq!(ctx.groups.len(), 3);
+        assert!(parse_perm_context("__P_PASSWD__\nroot:0\n").is_none());
+    }
+
+    #[test]
+    fn ls_long_iso_strips_symlink_arrow_target() {
+        let out = "lrwxrwxrwx 1 root root 4 2026-01-01 00:00 latest -> .ssh\n";
+        let map = parse_ls_long_iso(out);
+        assert!(map.get("latest").is_some(), "symlink name must not include '-> target'");
+        assert_eq!(map.get("latest").unwrap().0, "lrwxrwxrwx");
     }
 }
 
