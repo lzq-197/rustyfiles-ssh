@@ -801,6 +801,74 @@ async fn fetch(
     Ok(())
 }
 
+/// Uploads one local file to `dir_url` under `remote_name` in 256KB chunks with byte progress and a cooperative stop flag.
+pub fn upload_file_progress(
+    local: &Path,
+    dir_url: &str,
+    remote_name: &str,
+    progress: &dyn Fn(u64, u64),
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    if !safe_name(remote_name) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("SFTP upload: {remote_name}: not a single file name")));
+    }
+    on_server(dir_url, async |sftp, path| {
+        let remote = join(&path, remote_name);
+        let total = std::fs::metadata(local).map(|m| m.len()).unwrap_or(0);
+        let mut from = std::fs::File::open(local)?;
+        let mut to = sftp.create(remote.as_str()).await.map_err(|e| sftp_error("SFTP upload", &remote, e))?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut sent = 0u64;
+        loop {
+            if stop() {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "SFTP upload stopped"));
+            }
+            let n = std::io::Read::read(&mut from, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            to.write_all(&buf[..n]).await.map_err(|e| sftp_error("SFTP upload", &remote, e))?;
+            sent += n as u64;
+            progress(sent, total);
+        }
+        to.shutdown().await.map_err(|e| sftp_error("SFTP upload", &remote, e))
+    })
+}
+
+/// Downloads one remote file `url` into exact local path `dest` with byte progress and a cooperative stop flag. Returns bytes written.
+pub fn download_file_progress(
+    url: &str,
+    dest: &Path,
+    progress: &dyn Fn(u64, u64),
+    stop: &dyn Fn() -> bool,
+) -> std::io::Result<u64> {
+    use tokio::io::AsyncReadExt;
+    on_server(url, async |sftp, path| {
+        let mut from = sftp.open(path.as_str()).await.map_err(|e| sftp_error("SFTP download", &path, e))?;
+        let total = from.metadata().await.ok().and_then(|m| m.size).unwrap_or(0);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut to = std::fs::File::create(dest)?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut got = 0u64;
+        loop {
+            if stop() {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "SFTP download stopped"));
+            }
+            let n = from.read(&mut buf).await.map_err(|e| sftp_error("SFTP download", &path, e))?;
+            if n == 0 {
+                break;
+            }
+            std::io::Write::write_all(&mut to, &buf[..n])?;
+            got += n as u64;
+            progress(got, total);
+        }
+        Ok(got)
+    })
+}
+
 /// Uploads the local file `local` into the remote folder `dir_url`, over a file of that name already there.
 pub fn upload(local: &Path, dir_url: &str) -> std::io::Result<()> {
     let name = local_name(local)?;

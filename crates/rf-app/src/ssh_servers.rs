@@ -24,6 +24,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::prompt::{Body, Button, Kind};
 use crate::theme::{self, Palette};
 
+mod ssh_adv_views;
+use ssh_adv_views::{AdvState, BottomTab};
+
 const FILE: &str = "ssh_servers.json";
 
 /// 一条服务器会话。内存里 `password` 是明文；写进 `ssh_servers.json` 的永远是加密后的 `password_enc`（旧版明文文件读到后会自动转存加密）。
@@ -1972,7 +1975,8 @@ pub struct SessionPane {
     prev_net: Option<(u64, u64, Instant)>,
 
     // 下方 SFTP 文件面板
-    bottom_cmds_tab: bool,
+    bottom_tab: BottomTab,
+    adv: AdvState,
     remote_dir: String,
     entries: Vec<FsRow>,
     sel_file: Option<usize>,
@@ -2042,7 +2046,8 @@ impl SessionPane {
             metrics: Metrics::default(),
             proc_sort_cpu: false,
             prev_net: None,
-            bottom_cmds_tab: false,
+            bottom_tab: BottomTab::Files,
+            adv: AdvState::new(window, cx),
             remote_dir: initial_dir.unwrap_or_else(|| "~".to_string()),
             entries: Vec::new(),
             sel_file: None,
@@ -2113,12 +2118,15 @@ impl SessionPane {
                 });
             }
         }));
+        me.adv_init();
+        me._subs.push(ssh_adv_views::install_adv_keystroke(cx.entity().downgrade(), window, cx));
 
         let task = cx.spawn_in(window, async move |this, cx| {
             while let Some(m) = m_rx.next().await {
                 let ok = this
-                    .update_in(cx, |v, _, cx| {
+                    .update_in(cx, |v, window, cx| {
                         v.apply_metrics(m);
+                        v.adv_on_metrics_tick(window, cx);
                         cx.notify();
                     })
                     .is_ok();
@@ -2340,10 +2348,7 @@ impl SessionPane {
             cx.notify();
             return;
         }
-        self.history.push(cmd.clone());
-        if self.history.len() > 200 {
-            self.history.remove(0);
-        }
+        self.record_history_cmd_adv(&cmd);
         self.say(C_TERM_PROMPT, format!("{}{}", self.prompt_str(), cmd));
         self.exec_cmd(cmd, window, cx);
     }
@@ -2407,6 +2412,7 @@ impl SessionPane {
     }
 
     fn load_dir(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_history_path_adv(&dir);
         self.remote_dir = dir.clone();
         self.fs_busy = true;
         self.sel_file = None;
@@ -2735,6 +2741,15 @@ impl SessionPane {
         items.push(crate::fluent_menu::Item::action("下载", crate::fluent_menu::MenuIcon::Lucide(L::Download), move |window, cx| {
             let _ = me_dl.update(cx, |v, cx| v.download_selected(window, cx));
         }));
+        let me_pack_dl = me.clone();
+        let pack_target = name.clone();
+        items.push(crate::fluent_menu::Item::action("打包下载（自动压缩解压）…", crate::fluent_menu::MenuIcon::Lucide(L::Package), move |window, cx| {
+            let _ = me_pack_dl.update(cx, |v, cx| v.start_pack_download_item(pack_target.clone(), false, window, cx));
+        }));
+        let me_pack_dir = me.clone();
+        items.push(crate::fluent_menu::Item::action("打包当前目录并下载…", crate::fluent_menu::MenuIcon::Lucide(L::Archive), move |window, cx| {
+            let _ = me_pack_dir.update(cx, |v, cx| v.start_pack_download_item(String::new(), true, window, cx));
+        }));
         let me_ren = me.clone();
         items.push(crate::fluent_menu::Item::action("重命名", crate::fluent_menu::MenuIcon::Lucide(L::Pencil), move |window, cx| {
             let _ = me_ren.update(cx, |v, cx| v.rename_selected(window, cx));
@@ -2756,6 +2771,7 @@ impl SessionPane {
 
 impl Drop for SessionPane {
     fn drop(&mut self) {
+        self.save_history_now();
         self.alive.store(false, Ordering::Relaxed);
     }
 }
@@ -3180,7 +3196,18 @@ impl Render for SessionPane {
                     .child(div().text_color(rgb(0xe08a2b)).child(format!("↑ {}", fmt_rate(m.net_tx_bps))))
                     .child(div().text_color(rgb(0x2ba86f)).child(format!("↓ {}", fmt_rate(m.net_rx_bps))))
                     .child(div().flex_1())
-                    .child(div().text_color(p.text_tertiary).child("网络")),
+                    .child(
+                        div()
+                            .id("left-net-open-btn")
+                            .text_color(p.accent)
+                            .cursor_pointer()
+                            .tooltip(|_, cx| rf_ui::tooltip::text("打开多网卡速率与高级端口监控", cx))
+                            .child("多网卡/端口")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.adv.net_ports_view = false;
+                                this.set_bottom_tab_adv(BottomTab::Net, window, cx);
+                            })),
+                    ),
             )
             .child(disk_header)
             .child(div().flex_1().min_h_0().child(disk_list));
@@ -3283,6 +3310,38 @@ impl Render for SessionPane {
                     .whitespace_nowrap()
                     .child(format!("{}@{}:{}  {}", self.server.user, self.server.host, self.server.port, self.cwd)),
             )
+            .child(dark_term_btn("ssh-path-pick-btn", "路径", false).on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_path_picker(window, cx);
+            })))
+            .child(dark_term_btn("ssh-cmd-pick-btn", "补全", false).on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_cmd_picker(window, cx);
+            })))
+            .child(dark_term_btn("ssh-bg-pick-btn", "背景", false).on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.pick_terminal_bg_image(window, cx);
+            })))
+            .when(!self.adv.bg_path.is_empty(), |bar| {
+                bar.child(dark_term_btn("ssh-bg-dim-btn", "背景淡", false).on_click(cx.listener(|this, _, window, cx| {
+                    this.adv.bg_opacity = (this.adv.bg_opacity - 0.05).max(0.05);
+                    this.persist_bg_pref();
+                    cx.stop_propagation();
+                    cx.notify();
+                })))
+                .child(dark_term_btn("ssh-bg-bright-btn", "背景浓", false).on_click(cx.listener(|this, _, window, cx| {
+                    this.adv.bg_opacity = (this.adv.bg_opacity + 0.05).min(0.85);
+                    this.persist_bg_pref();
+                    cx.stop_propagation();
+                    cx.notify();
+                })))
+                .child(dark_term_btn("ssh-bg-clear-btn", "去背景", false).on_click(cx.listener(|this, _, window, cx| {
+                    this.adv.bg_path.clear();
+                    this.persist_bg_pref();
+                    cx.stop_propagation();
+                    cx.notify();
+                })))
+            })
             .child(dark_term_btn("ssh-hist-btn", "历史", false).on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.show_history = !this.show_history;
@@ -3306,6 +3365,7 @@ impl Render for SessionPane {
 
         let terminal = v_flex()
             .id("ssh-terminal-area")
+            .relative()
             .flex_1()
             .min_h_0()
             .bg(rgb(C_TERM_BG))
@@ -3336,6 +3396,7 @@ impl Render for SessionPane {
                 }
             }))
             .child(term_toolbar)
+            .when_some(self.adv_render_terminal_bg(), |d, bg| d.child(bg))
             .child(
                 div()
                     .id("ssh-term-scroll")
@@ -3376,64 +3437,17 @@ impl Render for SessionPane {
                     }))
                     .child(term_lines),
             )
+            .when_some(self.adv_render_popup_overlay(&p, cx), |d, ov| d.child(ov))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.input.read(cx).focus_handle(cx).focus(window, cx);
                 cx.notify();
             }));
 
-        // ---------------- 右下：SFTP 文件 / 命令面板 ----------------
-        let files_tab_btn = div()
-            .id("bottom-tab-files")
-            .px_3()
-            .py_1()
-            .text_xs()
-            .cursor_pointer()
-            .border_b_2()
-            .border_color(if !self.bottom_cmds_tab { p.accent } else { p.content_bg })
-            .text_color(if !self.bottom_cmds_tab { p.text } else { p.text_secondary })
-            .font_weight(if !self.bottom_cmds_tab { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-            .child("文件")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.bottom_cmds_tab = false;
-                cx.notify();
-            }));
-        let cmds_tab_btn = div()
-            .id("bottom-tab-cmds")
-            .px_3()
-            .py_1()
-            .text_xs()
-            .cursor_pointer()
-            .border_b_2()
-            .border_color(if self.bottom_cmds_tab { p.accent } else { p.content_bg })
-            .text_color(if self.bottom_cmds_tab { p.text } else { p.text_secondary })
-            .font_weight(if self.bottom_cmds_tab { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-            .child("命令")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.bottom_cmds_tab = true;
-                cx.notify();
-            }));
-
-        let tab_bar = h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(p.divider)
-            .child(h_flex().child(files_tab_btn).child(cmds_tab_btn))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1()
-                    .pr_2()
-                    .child(
-                        icon_btn("fs-mainwin-btn", L::FolderOpen, "在主窗口文件管理器中打开当前目录", &p)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_in_main_window(cx))),
-                    ),
-            );
+        // ---------------- 右下：文件 / 命令 / 进程 / 网络 / 系统 / 历史 六页签面板 ----------------
+        let tab_bar = self.adv_render_tab_bar(&p, cx);
 
         let mut bottom_body = v_flex().w_full().min_h_0();
-        if self.bottom_cmds_tab {
+        if self.bottom_tab == BottomTab::Quick {
             let mut qlist = v_flex().id("ssh-quick-list").p_2().gap_1().overflow_y_scroll();
             for (i, (label, cmd, desc)) in QUICK_COMMANDS.iter().enumerate() {
                 let cmd_s = cmd.to_string();
@@ -3472,7 +3486,7 @@ impl Render for SessionPane {
                 );
             }
             bottom_body = bottom_body.child(tab_bar).child(div().flex_1().min_h_0().child(qlist));
-        } else {
+        } else if self.bottom_tab == BottomTab::Files {
             // 路径栏 + 工具按钮
             let mut crumbs = h_flex().flex_1().min_w_0().items_center().gap_0p5().px_1().overflow_hidden();
             let root_btn = div()
@@ -3526,6 +3540,22 @@ impl Render for SessionPane {
                 .child(icon_btn("fs-refresh", L::RefreshCw, "刷新", &p).on_click(cx.listener(|this, _, window, cx| this.refresh_files(window, cx))))
                 .child(icon_btn("fs-upload", L::Upload, "上传本机文件/文件夹到当前目录（也可直接拖入下方）", &p).on_click(cx.listener(|this, _, window, cx| this.pick_and_upload(window, cx))))
                 .child(icon_btn("fs-download", L::Download, "下载选中项到本机", &p).on_click(cx.listener(|this, _, window, cx| this.download_selected(window, cx))))
+                .child(icon_btn("fs-pack-up", L::Package, "打包上传：本地压缩 → SFTP 上传 → 远端自动解压（适合大量小文件/文件夹）", &p).on_click(cx.listener(|this, _, window, cx| this.start_pack_upload_dialog(window, cx))))
+                .child(icon_btn("fs-pack-dl", L::Archive, "打包下载选中项：远端压缩 → 下载 → 本地自动解压", &p).on_click(cx.listener(|this, _, window, cx| this.start_pack_download_selected(window, cx))))
+                .child(
+                    div()
+                        .id("fs-pack-curdir-btn")
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(theme::RADIUS_SM)
+                        .text_xs()
+                        .text_color(p.accent)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.accent.opacity(0.1)))
+                        .tooltip(|_, cx| rf_ui::tooltip::text("打包下载当前远程目录全部内容并本地解压", cx))
+                        .child("打包目录")
+                        .on_click(cx.listener(|this, _, window, cx| this.start_pack_download_item(String::new(), true, window, cx))),
+                )
                 .child(icon_btn("fs-mkdir", L::FolderPlus, "新建远程文件夹", &p).on_click(cx.listener(|this, _, window, cx| this.mkdir_prompt(window, cx))))
                 .child(icon_btn("fs-rename", L::Pencil, "重命名选中项", &p).on_click(cx.listener(|this, _, window, cx| this.rename_selected(window, cx))))
                 .child(icon_btn("fs-perm", L::ShieldCheck, "可视化修改选中项权限与属主", &p).on_click(cx.listener(|this, _, window, cx| this.open_perm_for_selected(PermFocus::All, window, cx))))
@@ -3741,6 +3771,8 @@ impl Render for SessionPane {
                     )
                     .child(v_flex().flex_1().min_w_0().h_full().child(header).child(table_area)),
             );
+        } else {
+            bottom_body = bottom_body.child(tab_bar).child(self.adv_render_tab_body(&p, cx));
         }
 
         let right_side = v_flex()
