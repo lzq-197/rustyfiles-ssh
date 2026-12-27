@@ -125,8 +125,10 @@ foreach ($n in 'rustyfiles.exe', 'directlook.exe') {
 $shell = New-Object -ComObject WScript.Shell
 foreach ($lnkPath in @($startMenu) + $(if ($Desktop) { @($desktopLnk) } else { @() })) {
     $lnk = $shell.CreateShortcut($lnkPath)
-    $lnk.TargetPath = Join-Path $dest "rustyfiles.exe"
+    $exePath = Join-Path $dest "rustyfiles.exe"
+    $lnk.TargetPath = $exePath
     $lnk.WorkingDirectory = $dest
+    $lnk.IconLocation = "$exePath,0"
     $lnk.Description = "rustyfiles - a fast file manager"
     $lnk.Save()
 }
