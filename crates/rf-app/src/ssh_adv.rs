@@ -265,6 +265,36 @@ pub fn parse_tcp_conns(text: &str) -> Vec<TcpConn> {
         if toks.is_empty() {
             continue;
         }
+        // netstat -antp: `tcp 0 0 0.0.0.0:22 0.0.0.0:* LISTEN 231/sshd`（非 root 可能省略第 7 列 PID/程序名）
+        // 与 ss 区分：netstat 第 2、3 列是数字 Recv-Q / Send-Q，第 4 列才是本地地址。
+        if (toks[0].starts_with("tcp") || toks[0].starts_with("udp"))
+            && toks.len() >= 6
+            && toks[1].parse::<u64>().is_ok()
+            && toks[2].parse::<u64>().is_ok()
+            && toks[3].contains(':')
+            && toks[4].contains(':')
+        {
+            let state = toks[5].to_string();
+            if state == "LISTEN" {
+                continue; // 监听占位行不计入连接明细，避免与监听表重复计数
+            }
+            let (local_ip, local_port) = split_host_port(toks[3]);
+            let (remote_ip, remote_port) = split_host_port(toks[4]);
+            if local_port == 0 {
+                continue;
+            }
+            let (pid, name) = if let Some(p) = toks.get(6) {
+                if let Some((ps, prog)) = p.split_once('/') {
+                    (ps.parse::<u32>().unwrap_or(0), prog.trim_end_matches(':').to_string())
+                } else {
+                    (0, String::new())
+                }
+            } else {
+                (0, String::new())
+            };
+            out.push(TcpConn { state, local_ip, local_port, remote_ip, remote_port, pid, name, bytes_rx: 0, bytes_tx: 0, rx_bps: 0.0, tx_bps: 0.0 });
+            continue;
+        }
         let start = if toks[0] == "tcp" || toks[0] == "udp" { 1 } else { 0 };
         if toks.len() < start + 5 {
             continue;
@@ -286,6 +316,15 @@ pub fn parse_tcp_conns(text: &str) -> Vec<TcpConn> {
         out.push(TcpConn { state, local_ip, local_port, remote_ip, remote_port, pid, name, bytes_rx: 0, bytes_tx: 0, rx_bps: 0.0, tx_bps: 0.0 });
     }
     out
+}
+
+/// 下表连接明细过滤：与 `summarize_net` 计数口径严格一致（本机目标端口 + 监听 IP + 进程匹配），
+/// 不把无关进程发往外部同端口的出站连接混进来。
+pub fn net_detail_matches(sr: &ProcNetSummary, c: &TcpConn) -> bool {
+    let match_port = c.local_port == sr.port
+        && (sr.listen_ip == c.local_ip || sr.listen_ip == "0.0.0.0" || sr.listen_ip == "::" || sr.listen_ip == "*");
+    let match_pid = sr.pid != 0 && sr.pid == c.pid;
+    match_port && (match_pid || sr.pid == 0)
 }
 
 pub type ConnRateMap = HashMap<(String, u16, String, u16, u32), (u64, u64, i64)>;
@@ -593,6 +632,16 @@ pub struct PathEntry {
 }
 
 pub fn remote_ls_script(dir: &str) -> String {
+    // `~` 必须留在引号外，否则 bash 不会展开家目录；`~/` 后的子路径分段单独转义后拼接（如 `~/'my dir'`）。
+    if dir == "~" {
+        return "ls -1Ap ~ 2>/dev/null".to_string();
+    }
+    if let Some(rest) = dir.strip_prefix("~/") {
+        if rest.is_empty() {
+            return "ls -1Ap ~/ 2>/dev/null".to_string();
+        }
+        return format!("ls -1Ap ~/{rest_q} 2>/dev/null", rest_q = shell_quote(rest));
+    }
     format!("ls -1Ap {} 2>/dev/null", shell_quote(dir))
 }
 
@@ -917,6 +966,25 @@ pub fn pack_local_tar_gz(
     Ok(out_size)
 }
 
+/// 直接覆盖写入指定主机的历史（用于「清空列表」等权威删除，避免并集合并把已清数据从磁盘恢复）。
+pub fn overwrite_history_host(path: &Path, key: &str, entry: &HostHistory) -> io::Result<()> {
+    let mut map = load_history_map(path);
+    map.insert(key.to_string(), entry.clone());
+    save_history_map(path, &map)
+}
+
+/// 路径补全插入：把输入末尾未闭合的当前 token 替换为转义后的完整路径（含空格等字符保持单个 shell 参数）。
+pub fn replace_last_token_with_path(input: &str, full_path: &str) -> String {
+    let head = if input.is_empty() || input.ends_with(char::is_whitespace) {
+        input.to_string()
+    } else if let Some((head, _last)) = input.rsplit_once(char::is_whitespace) {
+        format!("{head} ")
+    } else {
+        String::new()
+    };
+    format!("{head}{} ", shell_quote(full_path))
+}
+
 /// 相对路径必须在目标目录内部：不允许绝对路径、`..`、盘符前缀或空路径。
 pub fn is_safe_archive_rel(path: &Path) -> bool {
     if path.as_os_str().is_empty() || path.is_absolute() {
@@ -970,11 +1038,10 @@ pub fn unpack_local_tar_gz(archive: &Path, dest_dir: &Path, log: &dyn Fn(String)
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("压缩包包含越界路径，已中止解包：{}", rel.display())));
         }
         if entry.header().entry_type().is_symlink() || entry.header().entry_type().is_hard_link() {
-            if let Some(link) = entry.link_name()? {
-                if !is_safe_link_target(&rel, &link) {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("压缩包包含越界链接，已中止解包：{}", rel.display())));
-                }
-            }
+            // 与本地打包上传一致：跨平台解包不创建符号/硬链接（非提权 Windows 创建软链必失败），
+            // 跳过链接条目并继续解其余普通文件，绝不因链接目标或权限中止整包。
+            log(format!("跳过链接项（跨平台解压不创建链接）：{}", rel.display()));
+            continue;
         }
         let size = entry.header().size().unwrap_or(0);
         if entry.unpack_in(dest_dir)? {
@@ -1206,6 +1273,149 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!root.join("evil.txt").exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn netstat_fallback_conns_and_detail_filter_consistency() {
+        let ns = "Active Internet connections (servers and established)\n\
+                  Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name\n\
+                  tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN      231/sshd\n\
+                  tcp        0      0 :::443                  :::*                    LISTEN      910/nginx:\n\
+                  tcp        0    264 172.28.109.125:36186     185.125.190.107:443     ESTABLISHED 199/snapd\n\
+                  tcp6       0      0 ::ffff:127.0.0.1:22      ::ffff:127.0.0.1:50000   ESTABLISHED 812/sshd\n";
+        let conns = parse_tcp_conns(ns);
+        assert_eq!(conns.len(), 2, "netstat LISTEN 行不应计入连接明细: {conns:?}");
+        assert_eq!(conns[0].state, "ESTABLISHED");
+        assert_eq!(conns[0].local_ip, "172.28.109.125");
+        assert_eq!(conns[0].local_port, 36186);
+        assert_eq!(conns[0].remote_ip, "185.125.190.107");
+        assert_eq!(conns[0].remote_port, 443);
+        assert_eq!(conns[0].pid, 199);
+        assert_eq!(conns[0].name, "snapd");
+        assert_eq!(conns[1].local_port, 22);
+        assert_eq!(conns[1].pid, 812);
+        // 非 root 省略 PID 列时仍应解析地址与状态
+        let nonroot = "tcp        0      0 10.0.0.2:55000           93.184.216.34:80        ESTABLISHED\n";
+        let c2 = parse_tcp_conns(nonroot);
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].local_port, 55000);
+        assert_eq!(c2[0].pid, 0);
+
+        // 汇总计数与下表明细过滤必须使用同一口径
+        let listen = vec![ListenSocket { proto: "tcp".into(), state: "LISTEN".into(), ip: "0.0.0.0".into(), port: 443, pid: 1, name: "nginx".into() }];
+        let mk = |lp: u16, rp: u16, pid: u32, lname: &str| TcpConn {
+            state: "ESTABLISHED".into(), local_ip: "10.0.0.5".into(), local_port: lp, remote_ip: "8.8.8.8".into(), remote_port: rp,
+            pid, name: lname.into(), bytes_rx: 0, bytes_tx: 0, rx_bps: 0.0, tx_bps: 0.0,
+        };
+        let conns = vec![mk(443, 50001, 1, "nginx"), mk(55000, 443, 99, "curl")];
+        let sum = summarize_net(&listen, &conns);
+        let sr = sum.iter().find(|r| r.port == 443 && r.pid == 1).unwrap();
+        let matched: Vec<&TcpConn> = conns.iter().filter(|c| net_detail_matches(sr, c)).collect();
+        assert_eq!(sr.conns, matched.len());
+        assert_eq!(sr.conns, 1);
+        assert_eq!(matched[0].pid, 1);
+    }
+
+    #[test]
+    fn remote_ls_script_tilde_stays_unquoted() {
+        assert_eq!(remote_ls_script("~"), "ls -1Ap ~ 2>/dev/null");
+        assert_eq!(remote_ls_script("~/"), "ls -1Ap ~/ 2>/dev/null");
+        assert_eq!(remote_ls_script("~/.ssh"), "ls -1Ap ~/.ssh 2>/dev/null");
+        assert_eq!(remote_ls_script("~/my dir"), "ls -1Ap ~/'my dir' 2>/dev/null");
+        assert_eq!(remote_ls_script("/tmp/a b"), "ls -1Ap '/tmp/a b' 2>/dev/null");
+    }
+
+    #[test]
+    fn overwrite_history_host_clears_persisted_history() {
+        let dir = std::env::temp_dir().join(format!("rf-hist-clear-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let file = dir.join("ssh_history.json");
+        let mut h = HostHistory::default();
+        for c in ["ls", "cd /etc", "pwd"] {
+            add_history_cmd(&mut h, c);
+        }
+        add_history_path(&mut h, "/etc");
+        save_history_host_map_init(&file, "u@h:22", &h);
+
+        // 清空命令但保留路径（对应路径/命令子页签分别清空）
+        let mut after_cmd_clear = h.clone();
+        after_cmd_clear.cmds.clear();
+        overwrite_history_host(&file, "u@h:22", &after_cmd_clear).unwrap();
+        let loaded = load_history_map(&file);
+        let got = loaded.get("u@h:22").unwrap();
+        assert!(got.cmds.is_empty());
+        assert_eq!(got.paths, vec!["/etc".to_string()]);
+
+        // 再清空路径
+        overwrite_history_host(&file, "u@h:22", &HostHistory::default()).unwrap();
+        let loaded2 = load_history_map(&file);
+        assert_eq!(loaded2.get("u@h:22"), Some(&HostHistory::default()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn save_history_host_map_init(path: &Path, key: &str, h: &HostHistory) {
+        let mut map = HistoryMap::new();
+        map.insert(key.to_string(), h.clone());
+        save_history_map(path, &map).unwrap();
+    }
+
+    #[test]
+    fn replace_partial_path_token_and_keep_single_shell_arg() {
+        assert_eq!(replace_last_token_with_path("cd /etc/ng", "/etc/nginx"), "cd /etc/nginx ");
+        assert_eq!(replace_last_token_with_path("cat /var/log/", "/var/log/auth.log"), "cat /var/log/auth.log ");
+        assert_eq!(replace_last_token_with_path("cd ", "/tmp/x"), "cd /tmp/x ");
+        assert_eq!(replace_last_token_with_path("doc", "/home/u/doc"), "/home/u/doc ");
+        let s = replace_last_token_with_path("tar -xzf /tmp/my", "/tmp/my backup.tar.gz");
+        let fields = split_shell_fields(&s);
+        assert_eq!(fields, vec!["tar", "-xzf", "/tmp/my backup.tar.gz"]);
+    }
+
+    #[test]
+    fn unpack_skips_symlinks_and_never_aborts_regular_files() {
+        let root = std::env::temp_dir().join(format!("rf-pack-lnk-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/dir")).unwrap();
+        std::fs::write(root.join("src/dir/a.txt"), b"hello link test").unwrap();
+
+        let tgz = root.join("with_links.tar.gz");
+        {
+            let f = std::fs::File::create(&tgz).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut b = tar::Builder::new(gz);
+            // 使用与远端 tar 相同语义：先放目录/普通文件，再放绝对软链与相对软链，再放后续普通文件
+            b.append_dir("dir", root.join("src/dir")).unwrap();
+            b.append_path_with_name(root.join("src/dir/a.txt"), "dir/a.txt").unwrap();
+
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(tar::EntryType::Symlink);
+            h1.set_path("dir/link_abs").unwrap();
+            h1.set_size(0);
+            h1.set_mode(0o777);
+            h1.set_link_name("/etc/passwd").unwrap();
+            h1.set_cksum();
+            b.append(&h1, std::io::empty()).unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(tar::EntryType::Symlink);
+            h2.set_path("dir/link_rel").unwrap();
+            h2.set_size(0);
+            h2.set_mode(0o777);
+            h2.set_link_name("a.txt").unwrap();
+            h2.set_cksum();
+            b.append(&h2, std::io::empty()).unwrap();
+
+            std::fs::write(root.join("src/dir/b.txt"), b"second file").unwrap();
+            b.append_path_with_name(root.join("src/dir/b.txt"), "dir/b.txt").unwrap();
+            b.finish().unwrap();
+        }
+        let dest = root.join("out");
+        let log = |_: String| {};
+        let (count, _) = unpack_local_tar_gz(&tgz, &dest, &log, &|| false).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(std::fs::read_to_string(dest.join("dir/a.txt")).unwrap(), "hello link test");
+        assert_eq!(std::fs::read_to_string(dest.join("dir/b.txt")).unwrap(), "second file");
+        assert!(std::fs::symlink_metadata(dest.join("dir/link_abs")).is_err());
+        assert!(std::fs::symlink_metadata(dest.join("dir/link_rel")).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 

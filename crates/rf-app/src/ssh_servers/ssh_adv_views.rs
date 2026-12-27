@@ -156,7 +156,14 @@ impl AdvState {
         let (net_search, s1) = make_search_box(window, cx, "筛选 IP / 端口 / 进程名…");
         let (proc_search, s2) = make_search_box(window, cx, "按名称 / 命令行 / 用户筛选进程…");
         let (proc_env_search, s3) = make_search_box(window, cx, "筛选环境变量…");
-        let (hist_search, s4) = make_search_box(window, cx, "搜索历史…");
+        let hist_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索历史…"));
+        let s4 = cx.subscribe_in(&hist_search, window, |this: &mut SessionPane, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.adv.hist_sel = 0;
+                this.adv.hist_field = 0;
+                cx.notify();
+            }
+        });
         Self {
             nic_checked: HashMap::new(),
             nic_rates: Vec::new(),
@@ -427,12 +434,20 @@ impl SessionPane {
                 let _ = this.update_in(cx, |v, _, cx| {
                     let prev = std::mem::take(&mut v.adv.conn_prev);
                     v.adv.conn_prev = adv::apply_conn_rates(&mut c, &prev, t);
+                    let prev_sel_key = v
+                        .adv
+                        .sel_net_row
+                        .and_then(|i| v.adv.summary_rows.get(i))
+                        .map(|r| (r.pid, r.listen_ip.clone(), r.port, r.proto.clone()));
                     v.adv.summary_rows = adv::summarize_net(&l, &c);
                     v.adv.conn_rows = c;
                     v.adv.net_loading = false;
-                    if v.adv.sel_net_row.map(|i| i >= v.adv.summary_rows.len()).unwrap_or(true) {
-                        v.adv.sel_net_row = if v.adv.summary_rows.is_empty() { None } else { Some(0) };
-                    }
+                    // 自动刷新重排后按稳定标识找回原选中行，避免索引不变但选中了另一个进程/端口
+                    v.adv.sel_net_row = prev_sel_key
+                        .and_then(|k| {
+                            v.adv.summary_rows.iter().position(|r| (r.pid, r.listen_ip.as_str(), r.port, r.proto.as_str()) == (k.0, k.1.as_str(), k.2, k.3.as_str()))
+                        })
+                        .or_else(|| if v.adv.summary_rows.is_empty() { None } else { Some(0) });
                     cx.notify();
                 });
             }
@@ -721,6 +736,15 @@ impl SessionPane {
         cx.notify();
     }
 
+    fn insert_full_path_into_input(&mut self, full: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.input.read(cx).value().to_string();
+        let next = adv::replace_last_token_with_path(&cur, full);
+        self.input.update(cx, |s, cx| s.set_value(next, window, cx));
+        self.adv.popup = None;
+        self.input.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     pub fn pick_path_entry(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.adv.popup_paths.get(idx).cloned() else { return };
         self.adv.popup_sel = idx;
@@ -729,7 +753,7 @@ impl SessionPane {
             self.load_path_picker_dir(dir, window, cx);
         } else {
             let full = adv::join_remote_path(&self.adv.popup_dir, &entry.name);
-            self.insert_into_command_input(&full, true, window, cx);
+            self.insert_full_path_into_input(&full, window, cx);
         }
     }
 
@@ -741,7 +765,7 @@ impl SessionPane {
                     if e.is_dir && !shift {
                         self.load_path_picker_dir(full, window, cx);
                     } else {
-                        self.insert_into_command_input(&full, true, window, cx);
+                        self.insert_full_path_into_input(&full, window, cx);
                     }
                 }
             }
@@ -813,9 +837,13 @@ impl SessionPane {
 
     pub fn hist_current_text(&self, cx: &App) -> String {
         if self.adv.hist_sub == 0 {
-            self.hist_filtered_cmds(cx).get(self.adv.hist_sel).cloned().unwrap_or_default()
+            let list = self.hist_filtered_cmds(cx);
+            if list.is_empty() { return String::new(); }
+            list.get(self.adv.hist_sel.min(list.len() - 1)).cloned().unwrap_or_default()
         } else {
-            self.hist_filtered_paths(cx).get(self.adv.hist_sel).cloned().unwrap_or_default()
+            let list = self.hist_filtered_paths(cx);
+            if list.is_empty() { return String::new(); }
+            list.get(self.adv.hist_sel.min(list.len() - 1)).cloned().unwrap_or_default()
         }
     }
 
@@ -846,8 +874,9 @@ impl SessionPane {
             cx.notify();
         } else {
             let fields = adv::split_shell_fields(&text);
-            if let Some(f) = fields.get(self.adv.hist_field.min(fields.len().saturating_sub(1))).cloned() {
-                self.insert_into_command_input(&f, false, window, cx);
+            if let Some(f) = fields.get(self.adv.hist_field.min(fields.len().saturating_sub(1))) {
+                // 分词时引号已被剥离，插回 shell 输入行前需重新转义，确保仍是单个参数且不发生意外展开
+                self.insert_into_command_input(&adv::shell_quote(f), false, window, cx);
             }
         }
     }
@@ -861,9 +890,14 @@ impl SessionPane {
         }
         self.adv.hist_sel = 0;
         self.adv.hist_field = 0;
-        self.adv.hist_dirty = true;
         self.adv.hist_confirm_clear = false;
-        self.save_history_now();
+        // 清空属于权威删除，直接覆盖写磁盘该 host 项；不能走 save_history_now 的并集合并（否则会把旧记录立刻恢复）。
+        if let Some(p) = hist_store_path() {
+            self.adv.hist_dirty = adv::overwrite_history_host(&p, &self.adv_host_key(), &self.adv.hist_book).is_err();
+        } else {
+            self.adv.hist_dirty = false;
+        }
+        self.history = self.adv.hist_book.cmds.clone();
         cx.notify();
     }
 
@@ -971,7 +1005,6 @@ impl SessionPane {
                     &|| cancel_worker.load(Ordering::Relaxed),
                 ).map_err(|e| format!("本地打包失败：{e}"))?;
                 if cancel_worker.load(Ordering::Relaxed) {
-                    let _ = std::fs::remove_file(&local_tmp);
                     return Err("已取消".to_string());
                 }
                 let local_size = std::fs::metadata(&local_tmp).map(|m| m.len()).unwrap_or(0);
@@ -985,9 +1018,7 @@ impl SessionPane {
                     &|done, total| set_pack_progress(&sh_worker, done, total, "上传压缩包中"),
                     &|| cancel_worker.load(Ordering::Relaxed),
                 ).map_err(|e| format!("上传压缩包失败：{e}"))?;
-                let _ = std::fs::remove_file(&local_tmp);
                 if cancel_worker.load(Ordering::Relaxed) {
-                    let _ = run_exec(&server, &adv::remote_cleanup_cmd(&[remote_tmp.clone()]));
                     return Err("已取消，已清理远端临时包".to_string());
                 }
                 push_pack_log(&sh_worker, format!("上传完成，远端自动解压到 {} 并删除临时包…", remote_dest));
@@ -999,6 +1030,9 @@ impl SessionPane {
                 }
                 Ok(())
             })();
+            // 统一兜底清理本地与远端临时压缩包（覆盖压缩失败/取消、上传失败/取消等所有提前返回出口）
+            let _ = std::fs::remove_file(&local_tmp);
+            let _ = run_exec(&server, &adv::remote_cleanup_cmd(std::slice::from_ref(&remote_tmp)));
             match res {
                 Ok(()) => {
                     push_pack_log(&sh_worker, format!("打包上传全部完成！总耗时 {:.1} 秒", t_start.elapsed().as_secs_f64()));
@@ -1037,11 +1071,9 @@ impl SessionPane {
                 let pack_cmd = adv::pack_download_remote_cmd(&quoted_list, &cwd, &remote_tmp);
                 let out = run_exec(&server, &pack_cmd).map_err(|e| format!("远端压缩执行失败：{e}"))?;
                 if out.status != 0 {
-                    let _ = run_exec(&server, &adv::remote_cleanup_cmd(&[remote_tmp.clone()]));
                     return Err(format!("远端压缩失败（退出码 {}）：{}", out.status, out.stderr.trim()));
                 }
                 if cancel_worker.load(Ordering::Relaxed) {
-                    let _ = run_exec(&server, &adv::remote_cleanup_cmd(&[remote_tmp.clone()]));
                     return Err("已取消".to_string());
                 }
                 push_pack_log(&sh_worker, "远端压缩完成，开始 SFTP 下载…");
@@ -1053,9 +1085,7 @@ impl SessionPane {
                     &|done, total| set_pack_progress(&sh_worker, done, total, "下载压缩包中"),
                     &|| cancel_worker.load(Ordering::Relaxed),
                 ).map_err(|e| format!("下载压缩包失败：{e}"))?;
-                let _ = run_exec(&server, &adv::remote_cleanup_cmd(&[remote_tmp.clone()]));
                 if cancel_worker.load(Ordering::Relaxed) {
-                    let _ = std::fs::remove_file(&local_tmp);
                     return Err("已取消".to_string());
                 }
                 push_pack_log(&sh_worker, format!("开始本地解压到 {} …", dest_dir.display()));
@@ -1065,10 +1095,12 @@ impl SessionPane {
                     &|s| push_pack_log(&sh_worker, s),
                     &|| cancel_worker.load(Ordering::Relaxed),
                 ).map_err(|e| format!("本地解压失败：{e}"))?;
-                let _ = std::fs::remove_file(&local_tmp);
                 push_pack_log(&sh_worker, format!("本地解压完成 → {}", dest_dir.display()));
                 Ok(())
             })();
+            // 统一兜底清理远端临时包与本地临时下载包（覆盖远端压缩、下载失败/取消、本地解压失败/取消等全部出口）
+            let _ = run_exec(&server, &adv::remote_cleanup_cmd(std::slice::from_ref(&remote_tmp)));
+            let _ = std::fs::remove_file(&local_tmp);
             match res {
                 Ok(()) => {
                     push_pack_log(&sh_worker, format!("打包下载全部完成！总耗时 {:.1} 秒", t_start.elapsed().as_secs_f64()));
@@ -1114,29 +1146,26 @@ impl SessionPane {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
                 let (done, closed_early) = shared_poll.lock().map(|s| (s.done, !s.modal_open && !s.done)).unwrap_or((true, false));
                 if closed_early {
+                    // 提前关闭只发取消信号并继续轮询至 worker 收尾完成，绝不提前释放 pack_busy
                     cancel_poll.store(true, Ordering::Relaxed);
                 }
-                if done || closed_early {
-                    if closed_early {
-                        let _ = this.update_in(cx, |v, _, cx| {
-                            v.adv.pack_busy = false;
-                            cx.notify();
-                        });
-                    } else {
-                        let summary: Vec<String> = shared_poll.lock().map(|s| {
-                            let n = s.logs.len();
-                            let start = n.saturating_sub(5);
-                            s.logs[start..].to_vec()
-                        }).unwrap_or_default();
-                        let _ = this.update_in(cx, |v, window, cx| {
-                            v.adv.pack_busy = false;
+                if done {
+                    let modal_was_open = shared_poll.lock().map(|s| s.modal_open).unwrap_or(false);
+                    let summary: Vec<String> = shared_poll.lock().map(|s| {
+                        let n = s.logs.len();
+                        let start = n.saturating_sub(5);
+                        s.logs[start..].to_vec()
+                    }).unwrap_or_default();
+                    let _ = this.update_in(cx, |v, window, cx| {
+                        v.adv.pack_busy = false;
+                        if modal_was_open {
                             v.refresh_files(window, cx);
                             for l in summary {
                                 v.say(C_TERM_INFO, format!("[打包] {l}"));
                             }
-                            cx.notify();
-                        });
-                    }
+                        }
+                        cx.notify();
+                    });
                     break;
                 }
             }
@@ -1975,7 +2004,7 @@ impl SessionPane {
             let mut shown_d = 0usize;
             if let Some(sr) = &sel_row {
                 for (ci, c) in self.adv.conn_rows.iter().enumerate() {
-                    let matched = (sr.pid != 0 && c.pid == sr.pid) || c.local_port == sr.port || c.remote_port == sr.port;
+                    let matched = adv::net_detail_matches(sr, c);
                     if !matched {
                         continue;
                     }
@@ -2314,7 +2343,7 @@ impl SessionPane {
                     .text_color(if hot { rgb(0xffffff).into() } else { p.accent })
                     .child(f.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.insert_into_command_input(&ftxt, false, window, cx);
+                        this.insert_into_command_input(&adv::shell_quote(&ftxt), false, window, cx);
                     })),
             );
         }
