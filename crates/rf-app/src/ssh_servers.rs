@@ -7,7 +7,7 @@
 //! 会话存在 `%LOCALAPPDATA%\rustyfiles\ssh_servers.json`。密码在 Windows 上用 DPAPI（`CryptProtectData`）加密为 `password_enc`
 //! 后落盘，不写明文；留空密码则走 SSH 密钥（`~/.ssh` / ssh-agent）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1974,6 +1974,10 @@ pub struct SessionPane {
     fs_busy: bool,
     fs_status: String,
     fs_drop_over: bool,
+    tree_children: HashMap<String, Vec<(String, String)>>,
+    tree_expanded: HashSet<String>,
+    tree_loading: HashSet<String>,
+    tree_w: f32,
     left_w: f32,
     bottom_h: f32,
     term_sel: Option<((usize, usize), (usize, usize))>,
@@ -2046,6 +2050,10 @@ impl SessionPane {
             fs_busy: false,
             fs_status: String::new(),
             fs_drop_over: false,
+            tree_children: HashMap::new(),
+            tree_expanded: HashSet::new(),
+            tree_loading: HashSet::new(),
+            tree_w: 210.0,
             left_w: 212.0,
             bottom_h: 320.0,
             term_sel: None,
@@ -2056,6 +2064,11 @@ impl SessionPane {
         };
         me.metrics.ip = me.server.host.clone();
         me.qc_init_param_inputs(window, cx);
+        let home0 = me.home_dir_hint();
+        me.tree_expanded.insert(home0.clone());
+        me.tree_expanded.insert("/".to_string());
+        let init_dir = canonical_dir_str(&me.remote_dir.clone(), &home0);
+        me.tree_reveal_path(&init_dir, window, cx);
 
         // GPUI 会先匹配 Input 自身的 ctrl-a/c/v action（命中后 stop_propagation），
         // 普通 capture_key_down/on_key_down 收不到，因此用 keystroke interceptor 在 action 匹配前接管。
@@ -2407,6 +2420,9 @@ impl SessionPane {
     fn load_dir(&mut self, dir: String, window: &mut Window, cx: &mut Context<Self>) {
         self.record_history_path_adv(&dir);
         self.remote_dir = dir.clone();
+        let home_hint = self.home_dir_hint();
+        let norm_dir = canonical_dir_str(&dir, &home_hint);
+        self.tree_reveal_path(&norm_dir, window, cx);
         self.fs_busy = true;
         self.sel_file = None;
         self.retry_op = Some(PendingOp::LoadDir(dir.clone()));
@@ -2431,6 +2447,15 @@ impl SessionPane {
                             if v.retry_op == Some(PendingOp::LoadDir(dir.clone())) {
                                 v.retry_op = None;
                             }
+                            let subdirs: Vec<(String, String)> = rows
+                                .iter()
+                                .filter(|r| r.is_dir)
+                                .map(|r| {
+                                    let full = join_remote(&norm_dir, &r.name);
+                                    (r.name.clone(), full)
+                                })
+                                .collect();
+                            v.tree_children.insert(norm_dir.clone(), subdirs);
                             v.entries = rows;
                             v.fs_status = String::new();
                         }
@@ -2469,6 +2494,175 @@ impl SessionPane {
         let dir = if path == "~" { "~".to_string() } else if path.starts_with('/') { path.to_string() } else { join_remote(&self.remote_dir, path) };
         self.cwd = dir.clone();
         self.load_dir(dir, window, cx);
+    }
+
+    /// 异步拉取某个目录的直接子文件夹（仅走 SFTP 列表，排除符号链接避免目录树成环）。
+    fn tree_load_children(&mut self, path: &str, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let path = if path.is_empty() { "/".to_string() } else { path.to_string() };
+        if self.tree_loading.contains(&path) || (!force && self.tree_children.contains_key(&path)) {
+            return;
+        }
+        self.tree_loading.insert(path.clone());
+        cx.notify();
+        let server = self.server.clone();
+        let dir_bg = path.clone();
+        let (tx, mut rx) = mpsc::unbounded::<std::io::Result<Vec<(String, String)>>>();
+        std::thread::Builder::new()
+            .name("rf-ssh-tree".into())
+            .spawn(move || {
+                prime_password(&server);
+                let _ = tx.unbounded_send(fetch_tree_subdirs(&server, &dir_bg));
+            })
+            .ok();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Some(res) = rx.next().await {
+                let _ = this.update_in(cx, |v, _, cx| {
+                    v.tree_loading.remove(&path);
+                    if let Ok(rows) = res {
+                        v.tree_children.insert(path.clone(), rows);
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    /// 展开目标目录及其所有祖先节点，确保左侧树中能看到当前目录所在链路。
+    fn tree_reveal_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for anc in tree_ancestors(path) {
+            self.tree_expanded.insert(anc.clone());
+            self.tree_load_children(&anc, false, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn tree_toggle_node(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_expanded.contains(path) {
+            self.tree_expanded.remove(path);
+        } else {
+            self.tree_expanded.insert(path.to_string());
+            self.tree_load_children(path, false, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn tree_open_node(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tree_expanded.contains(path) {
+            self.tree_expanded.insert(path.to_string());
+            self.tree_load_children(path, false, window, cx);
+        }
+        self.jump_to(path, window, cx);
+    }
+
+    fn tree_context_menu(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        let mut items = Vec::new();
+        let me_open = me.clone();
+        let p_open = path.to_string();
+        items.push(crate::fluent_menu::Item::action("进入此目录", crate::fluent_menu::MenuIcon::Lucide(L::FolderOpen), move |window, cx| {
+            let _ = me_open.update(cx, |v, cx| v.tree_open_node(&p_open, window, cx));
+        }));
+        let me_ref = me.clone();
+        let p_ref = path.to_string();
+        items.push(crate::fluent_menu::Item::action("展开并刷新子目录", crate::fluent_menu::MenuIcon::Lucide(L::RefreshCw), move |window, cx| {
+            let _ = me_ref.update(cx, |v, cx| {
+                v.tree_expanded.insert(p_ref.clone());
+                v.tree_load_children(&p_ref, true, window, cx);
+                cx.notify();
+            });
+        }));
+        items.push(crate::fluent_menu::Item::Separator);
+        let p_copy = path.to_string();
+        items.push(crate::fluent_menu::Item::action("复制目录路径", crate::fluent_menu::MenuIcon::Lucide(L::Pencil), move |_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(p_copy.clone()));
+        }));
+        crate::fluent_menu::show(crate::fluent_menu::Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
+    /// 终端右上角按钮组的右键菜单替代：路径、补全、背景、历史、清屏、执行。
+    fn term_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.read(cx).focus_handle(cx).focus(window, cx);
+        let me = cx.entity().downgrade();
+        let mut items = Vec::new();
+        let me_path = me.clone();
+        items.push(crate::fluent_menu::Item::action("路径", crate::fluent_menu::MenuIcon::Lucide(L::FolderTree), move |window, cx| {
+            let _ = me_path.update(cx, |v, cx| v.open_path_picker(window, cx));
+        }));
+        let me_cmd = me.clone();
+        items.push(crate::fluent_menu::Item::action("补全", crate::fluent_menu::MenuIcon::Lucide(L::WandSparkles), move |window, cx| {
+            let _ = me_cmd.update(cx, |v, cx| v.open_cmd_picker(window, cx));
+        }));
+        items.push(crate::fluent_menu::Item::Separator);
+
+        let has_bg = !self.adv.bg_path.is_empty();
+        let me_bg = me.clone();
+        let bg_pick = crate::fluent_menu::Item::action("选择背景图片…", crate::fluent_menu::MenuIcon::Lucide(L::Image), move |window, cx| {
+            let _ = me_bg.update(cx, |v, cx| v.pick_terminal_bg_image(window, cx));
+        });
+        let me_dim = me.clone();
+        let bg_dim = crate::fluent_menu::Item::action("背景淡（降低不透明度）", crate::fluent_menu::MenuIcon::None, move |_, cx| {
+            let _ = me_dim.update(cx, |v, cx| {
+                v.adv.bg_opacity = (v.adv.bg_opacity - 0.05).max(0.05);
+                v.persist_bg_pref();
+                cx.notify();
+            });
+        })
+        .enabled(has_bg);
+        let me_bright = me.clone();
+        let bg_bright = crate::fluent_menu::Item::action("背景浓（提高不透明度）", crate::fluent_menu::MenuIcon::None, move |_, cx| {
+            let _ = me_bright.update(cx, |v, cx| {
+                v.adv.bg_opacity = (v.adv.bg_opacity + 0.05).min(0.85);
+                v.persist_bg_pref();
+                cx.notify();
+            });
+        })
+        .enabled(has_bg);
+        let me_clear_bg = me.clone();
+        let bg_clear = crate::fluent_menu::Item::action("去背景（恢复纯色）", crate::fluent_menu::MenuIcon::None, move |_, cx| {
+            let _ = me_clear_bg.update(cx, |v, cx| {
+                v.adv.bg_path.clear();
+                v.persist_bg_pref();
+                cx.notify();
+            });
+        })
+        .enabled(has_bg);
+        items.push(crate::fluent_menu::Item::sub("背景", crate::fluent_menu::MenuIcon::Lucide(L::Image), vec![bg_pick, bg_dim, bg_bright, bg_clear]));
+
+        let me_hist = me.clone();
+        items.push(crate::fluent_menu::Item::action("历史", crate::fluent_menu::MenuIcon::Lucide(L::Clock), move |window, cx| {
+            let _ = me_hist.update(cx, |v, cx| {
+                v.show_history = !v.show_history;
+                v.input.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+            });
+        })
+        .checked(self.show_history));
+
+        items.push(crate::fluent_menu::Item::Separator);
+        let me_clear = me.clone();
+        items.push(crate::fluent_menu::Item::action("清屏", crate::fluent_menu::MenuIcon::Lucide(L::Eraser), move |window, cx| {
+            let _ = me_clear.update(cx, |v, cx| {
+                v.lines.clear();
+                v.term_sel = None;
+                v.input.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+            });
+        })
+        .hint("Ctrl+L"));
+
+        let me_exec = me;
+        items.push(crate::fluent_menu::Item::action("执行", crate::fluent_menu::MenuIcon::Lucide(L::Play), move |window, cx| {
+            let _ = me_exec.update(cx, |v, cx| {
+                let cmd = v.input.read(cx).value().to_string();
+                v.input.update(cx, |s, cx| s.set_value("", window, cx));
+                v.submit_command(cmd, window, cx);
+                v.input.read(cx).focus_handle(cx).focus(window, cx);
+            });
+        })
+        .hint("Enter"));
+
+        crate::fluent_menu::show(crate::fluent_menu::Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
 
     fn selected_row(&self) -> Option<&FsRow> {
@@ -2895,6 +3089,83 @@ fn canonical_dir_str(s: &str, home: &str) -> String {
     if p.is_empty() { "/".to_string() } else { p }
 }
 
+/// 拉取远程目录的直接子文件夹列表（仅目录，按名称不区分大小写排序）。
+fn fetch_tree_subdirs(server: &Server, path: &str) -> std::io::Result<Vec<(String, String)>> {
+    let url = server.dir_url(path);
+    let entries = rf_win::sftp::list(&url)?;
+    let mut out: Vec<(String, String)> = entries
+        .into_iter()
+        .filter(|e| matches!(e.kind, EntryKind::Dir))
+        .map(|e| {
+            let name = e.name.to_string();
+            let full = join_remote(path, &name);
+            (name, full)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    Ok(out)
+}
+
+/// 从根 "/" 到目标路径的全部祖先及自身路径（用于自动展开当前目录链路）。
+fn tree_ancestors(path: &str) -> Vec<String> {
+    let clean = path.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return vec!["/".to_string()];
+    }
+    let mut out = vec!["/".to_string()];
+    let mut acc = String::new();
+    for part in clean.split('/').filter(|s| !s.is_empty()) {
+        acc.push('/');
+        acc.push_str(part);
+        out.push(acc.clone());
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TreeFlatRow {
+    path: String,
+    label: String,
+    depth: usize,
+    expanded: bool,
+    loaded: bool,
+    has_kids: bool,
+    loading: bool,
+}
+
+/// 将「已展开」部分的多根目录树拍平成带缩进深度的可见行序列（不递归调用自身，避免栈/类型膨胀）。
+fn flatten_tree_nodes(
+    roots: &[(String, String)],
+    expanded: &HashSet<String>,
+    children: &HashMap<String, Vec<(String, String)>>,
+    loading: &HashSet<String>,
+) -> Vec<TreeFlatRow> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(String, String, usize)> = roots.iter().rev().map(|(p, l)| (p.clone(), l.clone(), 0)).collect();
+    while let Some((path, label, depth)) = stack.pop() {
+        let is_exp = expanded.contains(&path);
+        let kids = children.get(&path);
+        let has_kids = kids.map(|k| !k.is_empty()).unwrap_or(false);
+        out.push(TreeFlatRow {
+            path: path.clone(),
+            label,
+            depth,
+            expanded: is_exp,
+            loaded: kids.is_some(),
+            has_kids,
+            loading: loading.contains(&path),
+        });
+        if is_exp {
+            if let Some(kids) = kids {
+                for (name, child_path) in kids.iter().rev() {
+                    stack.push((child_path.clone(), name.clone(), depth + 1));
+                }
+            }
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // 渲染：左侧监控栏 + 右上终端 + 右下文件管理
 // ---------------------------------------------------------------------------------------------
@@ -2903,6 +3174,8 @@ fn canonical_dir_str(s: &str, home: &str) -> String {
 struct LeftSplitDrag;
 #[derive(Clone)]
 struct BottomSplitDrag;
+#[derive(Clone)]
+struct TreeSplitDrag;
 struct SplitGhost;
 impl Render for SplitGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -3303,58 +3576,7 @@ impl Render for SessionPane {
                     .whitespace_nowrap()
                     .child(format!("{}@{}:{}  {}", self.server.user, self.server.host, self.server.port, self.cwd)),
             )
-            .child(dark_term_btn("ssh-path-pick-btn", "路径", false).on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.open_path_picker(window, cx);
-            })))
-            .child(dark_term_btn("ssh-cmd-pick-btn", "补全", false).on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.open_cmd_picker(window, cx);
-            })))
-            .child(dark_term_btn("ssh-bg-pick-btn", "背景", false).on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.pick_terminal_bg_image(window, cx);
-            })))
-            .when(!self.adv.bg_path.is_empty(), |bar| {
-                bar.child(dark_term_btn("ssh-bg-dim-btn", "背景淡", false).on_click(cx.listener(|this, _, window, cx| {
-                    this.adv.bg_opacity = (this.adv.bg_opacity - 0.05).max(0.05);
-                    this.persist_bg_pref();
-                    cx.stop_propagation();
-                    cx.notify();
-                })))
-                .child(dark_term_btn("ssh-bg-bright-btn", "背景浓", false).on_click(cx.listener(|this, _, window, cx| {
-                    this.adv.bg_opacity = (this.adv.bg_opacity + 0.05).min(0.85);
-                    this.persist_bg_pref();
-                    cx.stop_propagation();
-                    cx.notify();
-                })))
-                .child(dark_term_btn("ssh-bg-clear-btn", "去背景", false).on_click(cx.listener(|this, _, window, cx| {
-                    this.adv.bg_path.clear();
-                    this.persist_bg_pref();
-                    cx.stop_propagation();
-                    cx.notify();
-                })))
-            })
-            .child(dark_term_btn("ssh-hist-btn", "历史", false).on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.show_history = !this.show_history;
-                this.input.read(cx).focus_handle(cx).focus(window, cx);
-                cx.notify();
-            })))
-            .child(dark_term_btn("ssh-clear-btn", "清屏", false).on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.lines.clear();
-                this.term_sel = None;
-                this.input.read(cx).focus_handle(cx).focus(window, cx);
-                cx.notify();
-            })))
-            .child(dark_term_btn("ssh-exec-btn", "执行", true).on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                let cmd = this.input.read(cx).value().to_string();
-                this.input.update(cx, |s, cx| s.set_value("", window, cx));
-                this.submit_command(cmd, window, cx);
-                this.input.read(cx).focus_handle(cx).focus(window, cx);
-            })));
+            .child(div().text_xs().text_color(rgb(C_TERM_DIM)).child("右键菜单"));
 
         let terminal = v_flex()
             .id("ssh-terminal-area")
@@ -3364,6 +3586,10 @@ impl Render for SessionPane {
             .bg(rgb(C_TERM_BG))
             .border_b_1()
             .border_color(rgb(0x2b3c4d))
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.term_context_menu(window, cx);
+            }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if !this.sel_dragging {
                     return;
@@ -3517,50 +3743,99 @@ impl Render for SessionPane {
                 .child(icon_btn("fs-perm", L::ShieldCheck, "可视化修改选中项权限与属主", &p).on_click(cx.listener(|this, _, window, cx| this.open_perm_for_selected(PermFocus::All, window, cx))))
                 .child(icon_btn("fs-del", L::Trash, "删除选中项", &p).on_click(cx.listener(|this, _, window, cx| this.delete_selected(window, cx))));
 
-            // 左侧目录树（常用路径 + 当前目录子文件夹）
-            let mut tree = v_flex().id("ssh-dir-tree").flex_1().min_h_0().p_1().gap_0p5().overflow_y_scroll();
-            let quick_dirs = [("~ 家目录", "~"), ("/ 根目录", "/"), ("/etc", "/etc"), ("/usr", "/usr"), ("/var", "/var"), ("/var/log", "/var/log"), ("/tmp", "/tmp"), ("/opt", "/opt")];
-            for (label, path) in quick_dirs {
-                let active = self.remote_dir == path || (path == "~" && false);
-                tree = tree.child(
+            // 左侧递归目录树（家目录 + 根目录，按箭头逐级展开加载子文件夹）
+            let home_path = self.home_dir_hint();
+            let current_norm = canonical_dir_str(&self.remote_dir, &home_path);
+            let roots: Vec<(String, String)> = vec![(home_path, "家目录".to_string()), ("/".to_string(), "/ 根目录".to_string())];
+            let flat_nodes = flatten_tree_nodes(&roots, &self.tree_expanded, &self.tree_children, &self.tree_loading);
+
+            let tree_header = h_flex()
+                .h(px(30.))
+                .flex_shrink_0()
+                .px_2()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(p.divider)
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child("目录树"))
+                .child(
                     h_flex()
-                        .id(format!("qdir-{}", path.replace('/', "_")))
-                        .items_center()
                         .gap_1()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(3.))
-                        .bg(if active { p.selection } else { p.content_bg })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(p.hover))
-                        .child(Icon::new(L::Folder).size(px(12.)).text_color(rgb(0xe3a72f)))
-                        .child(div().text_xs().text_color(p.text).child(label.to_string()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if path == "~" {
-                                let home = format!("/home/{}", this.server.user);
-                                this.jump_to(&home, window, cx);
-                            } else {
-                                this.jump_to(path, window, cx);
+                        .child(icon_btn("ssh-tree-reload", L::RefreshCw, "刷新已展开的目录节点", &p).on_click(cx.listener(|this, _, window, cx| {
+                            let expanded: Vec<String> = this.tree_expanded.iter().cloned().collect();
+                            for p in expanded {
+                                this.tree_load_children(&p, true, window, cx);
                             }
-                        })),
+                        })))
+                        .child(icon_btn("ssh-tree-collapse-all", L::ChevronsDownUp, "收起全部目录", &p).on_click(cx.listener(|this, _, _, cx| {
+                            this.tree_expanded.clear();
+                            cx.notify();
+                        }))),
                 );
-            }
-            tree = tree.child(div().h(px(1.)).my_1().bg(p.divider));
-            for row in self.entries.iter().filter(|e| e.is_dir).take(40) {
-                let name = row.name.clone();
+
+            let mut tree = v_flex().id("ssh-dir-tree").flex_1().min_h_0().px_1().py_1().gap(px(1.)).overflow_y_scroll();
+            for (idx, row) in flat_nodes.iter().enumerate() {
+                let active = row.path == current_norm;
+                let p_toggle = row.path.clone();
+                let p_open = row.path.clone();
+                let p_ctx = row.path.clone();
+                let tip_path = row.path.clone();
+                let leaf_loaded = row.loaded && !row.has_kids;
+                let label_col = if active { p.text } else { p.text_secondary };
                 tree = tree.child(
                     h_flex()
-                        .id(format!("treedir-{}", name.replace(' ', "_")))
+                        .id(("ssh-tree-row", idx))
+                        .w_full()
+                        .h(px(25.))
+                        .pl(px(2. + row.depth as f32 * 14.))
+                        .pr(px(6.))
                         .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_0p5()
+                        .gap(px(4.))
                         .rounded(px(3.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(p.hover))
-                        .child(Icon::new(L::Folder).size(px(12.)).text_color(rgb(0xe3a72f)))
-                        .child(div().text_xs().text_color(p.text_secondary).max_w(px(112.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name.clone()))
-                        .on_click(cx.listener(move |this, _, window, cx| this.enter_subdir(&name, window, cx))),
+                        .bg(if active { p.selection } else { p.content_bg })
+                        .hover(move |s| s.bg(if active { p.selection } else { p.hover }))
+                        .tooltip(move |_, cx| rf_ui::tooltip::text(tip_path.clone(), cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.tree_open_node(&p_open, window, cx);
+                        }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            let _ = ev;
+                            this.tree_context_menu(&p_ctx, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .id(("ssh-tree-tw", idx))
+                                .size(px(16.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.tree_toggle_node(&p_toggle, window, cx);
+                                }))
+                                .child(
+                                    Icon::new(if row.expanded { L::ChevronDown } else { L::ChevronRight })
+                                        .size(px(11.))
+                                        .text_color(if leaf_loaded || row.loading { p.text_tertiary.opacity(0.6) } else { p.text_tertiary }),
+                                ),
+                        )
+                        .child(div().flex_shrink_0().child(Icon::new(if row.expanded { L::FolderOpen } else { L::Folder }).size(px(13.)).text_color(rgb(0xe3a72f))))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .text_color(label_col)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(row.label.clone()),
+                        ),
                 );
             }
 
@@ -3715,15 +3990,35 @@ impl Render for SessionPane {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .on_drag_move(cx.listener(|v, e: &DragMoveEvent<TreeSplitDrag>, _, cx| {
+                        let total_w = f32::from(e.bounds.size.width);
+                        let wanted = f32::from(e.event.position.x - e.bounds.left());
+                        let max_w = (total_w - 420.0).max(150.0).min(520.0);
+                        let w = wanted.clamp(150.0, max_w).round();
+                        if (v.tree_w - w).abs() > 0.5 {
+                            v.tree_w = w;
+                            cx.notify();
+                        }
+                    }))
                     .child(
                         v_flex()
-                            .w(px(150.))
+                            .w(px(self.tree_w))
                             .h_full()
                             .flex_shrink_0()
-                            .border_r_1()
-                            .border_color(p.divider)
                             .bg(p.sidebar_bg)
+                            .child(tree_header)
                             .child(tree),
+                    )
+                    .child(
+                        div()
+                            .id("ssh-tree-split")
+                            .w(px(4.))
+                            .flex_shrink_0()
+                            .h_full()
+                            .cursor_col_resize()
+                            .bg(p.divider)
+                            .hover(|s| s.bg(p.accent))
+                            .on_drag(TreeSplitDrag, |_, _, _, cx| cx.new(|_| SplitGhost)),
                     )
                     .child(v_flex().flex_1().min_w_0().h_full().child(header).child(table_area)),
             );
@@ -4338,9 +4633,52 @@ fn open_window_inner(preselect: Option<(Server, Option<String>)>, cx: &mut App) 
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_dir_str, col_at_x, history_nav, parent_remote, parse_ls_long_iso, parse_metrics,
-        paste_command_text, remove_from_list, selection_text, take_cwd_markers, wrap_cwd_script, Server,
+        canonical_dir_str, col_at_x, flatten_tree_nodes, history_nav, parent_remote, parse_ls_long_iso, parse_metrics,
+        paste_command_text, remove_from_list, selection_text, take_cwd_markers, tree_ancestors, wrap_cwd_script, Server,
     };
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn tree_ancestors_builds_root_to_self_chain() {
+        assert_eq!(tree_ancestors("/"), vec!["/".to_string()]);
+        assert_eq!(tree_ancestors("/opt/"), vec!["/".to_string(), "/opt".to_string()]);
+        assert_eq!(
+            tree_ancestors("/opt/redger/application"),
+            vec!["/".to_string(), "/opt".to_string(), "/opt/redger".to_string(), "/opt/redger/application".to_string()]
+        );
+        assert_eq!(canonical_dir_str("~", "/root"), "/root");
+        assert_eq!(canonical_dir_str("~/logs", "/root"), "/root/logs");
+    }
+
+    #[test]
+    fn flatten_tree_nodes_only_expands_visible_branches() {
+        let roots = vec![("/root".to_string(), "家目录".to_string()), ("/".to_string(), "/ 根目录".to_string())];
+        let mut children: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        children.insert(
+            "/".to_string(),
+            vec![("etc".to_string(), "/etc".to_string()), ("opt".to_string(), "/opt".to_string())],
+        );
+        children.insert("/opt".to_string(), vec![("redger".to_string(), "/opt/redger".to_string())]);
+        children.insert(
+            "/root".to_string(),
+            vec![(".ssh".to_string(), "/root/.ssh".to_string()), ("logs".to_string(), "/root/logs".to_string())],
+        );
+        // 仅展开 "/"：家目录折叠不显示其子节点；"/" 展开显示 etc、opt，但 opt 未展开所以不显示 redger
+        let expanded: HashSet<String> = ["/".to_string()].into_iter().collect();
+        let rows = flatten_tree_nodes(&roots, &expanded, &children, &HashSet::new());
+        let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, vec!["/root", "/", "/etc", "/opt"]);
+        assert_eq!(rows.iter().map(|r| r.depth).collect::<Vec<_>>(), vec![0, 0, 1, 1]);
+
+        // 展开家目录与 /opt 后按层级递归显示
+        let expanded2: HashSet<String> = ["/".to_string(), "/opt".to_string(), "/root".to_string()].into_iter().collect();
+        let rows2 = flatten_tree_nodes(&roots, &expanded2, &children, &HashSet::new());
+        let paths2: Vec<&str> = rows2.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths2, vec!["/root", "/root/.ssh", "/root/logs", "/", "/etc", "/opt", "/opt/redger"]);
+        assert_eq!(rows2[6].depth, 2);
+        assert!(rows2[6].has_kids == false);
+        assert_eq!(tree_ancestors(&rows2[6].path), vec!["/".to_string(), "/opt".to_string(), "/opt/redger".to_string()]);
+    }
 
     #[test]
     fn terminal_selection_columns_and_multiline_copy() {
