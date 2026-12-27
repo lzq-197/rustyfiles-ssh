@@ -7,9 +7,9 @@
 //! 会话存在 `%LOCALAPPDATA%\rustyfiles\ssh_servers.json`。密码在 Windows 上用 DPAPI（`CryptProtectData`）加密为 `password_enc`
 //! 后落盘，不写明文；留空密码则走 SSH 密钥（`~/.ssh` / ssh-agent）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1978,6 +1978,7 @@ pub struct SessionPane {
     tree_expanded: HashSet<String>,
     tree_loading: HashSet<String>,
     tree_w: f32,
+    fav_open: bool,
     left_w: f32,
     bottom_h: f32,
     term_sel: Option<((usize, usize), (usize, usize))>,
@@ -2054,6 +2055,7 @@ impl SessionPane {
             tree_expanded: HashSet::new(),
             tree_loading: HashSet::new(),
             tree_w: 210.0,
+            fav_open: true,
             left_w: 212.0,
             bottom_h: 320.0,
             term_sel: None,
@@ -2555,9 +2557,63 @@ impl SessionPane {
         self.jump_to(path, window, cx);
     }
 
+    fn toggle_favorite_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let norm = canonical_dir_str(path, &self.home_dir_hint());
+        let key = fav_server_key(&self.server);
+        {
+            let mut guard = fav_store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            fav_toggle_in_map(&mut guard, &key, &norm);
+            fav_persist_locked(&guard);
+        }
+        cx.notify();
+    }
+
+    fn add_favorite_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let norm = canonical_dir_str(path, &self.home_dir_hint());
+        let key = fav_server_key(&self.server);
+        {
+            let mut guard = fav_store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+            fav_add_in_map(&mut guard, &key, &norm);
+            fav_persist_locked(&guard);
+        }
+        cx.notify();
+    }
+
+    fn current_favorites(&self) -> Vec<String> {
+        let key = fav_server_key(&self.server);
+        let guard = fav_store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&key).cloned().unwrap_or_default()
+    }
+
+    fn fav_context_menu(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        let mut items = Vec::new();
+        let me_open = me.clone();
+        let p_open = path.to_string();
+        items.push(crate::fluent_menu::Item::action("进入此目录", crate::fluent_menu::MenuIcon::Lucide(L::FolderOpen), move |window, cx| {
+            let _ = me_open.update(cx, |v, cx| v.tree_open_node(&p_open, window, cx));
+        }));
+        let me_del = me;
+        let p_del = path.to_string();
+        items.push(crate::fluent_menu::Item::action("取消收藏", crate::fluent_menu::MenuIcon::Lucide(L::Star), move |_, cx| {
+            let _ = me_del.update(cx, |v, cx| v.toggle_favorite_path(&p_del, cx));
+        }));
+        crate::fluent_menu::show(crate::fluent_menu::Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
     fn tree_context_menu(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let mut items = Vec::new();
+        let is_fav = {
+            let favs = self.current_favorites();
+            favs.iter().any(|p| p == path)
+        };
+        let me_fav = me.clone();
+        let p_fav = path.to_string();
+        items.push(crate::fluent_menu::Item::action(if is_fav { "取消收藏" } else { "收藏此目录" }, crate::fluent_menu::MenuIcon::Lucide(L::Star), move |_, cx| {
+            let _ = me_fav.update(cx, |v, cx| v.toggle_favorite_path(&p_fav, cx));
+        }));
+        items.push(crate::fluent_menu::Item::Separator);
         let me_open = me.clone();
         let p_open = path.to_string();
         items.push(crate::fluent_menu::Item::action("进入此目录", crate::fluent_menu::MenuIcon::Lucide(L::FolderOpen), move |window, cx| {
@@ -3166,6 +3222,93 @@ fn flatten_tree_nodes(
     out
 }
 
+// ---------------------------------------------------------------- 收藏夹（按服务器隔离，落盘持久化）
+
+const FAV_FILE_NAME: &str = "ssh_favorites.json";
+
+fn fav_server_key(server: &Server) -> String {
+    format!("{}@{}:{}", server.user, server.host, server.port)
+}
+
+fn fav_label_for_path(path: &str) -> String {
+    let t = path.trim_end_matches('/');
+    if t.is_empty() {
+        return "/".to_string();
+    }
+    t.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(t).to_string()
+}
+
+/// 切换收藏状态：原本已收藏则移除并返回 false；原本未收藏则加入并返回 true。
+fn fav_toggle_in_map(map: &mut BTreeMap<String, Vec<String>>, key: &str, path: &str) -> bool {
+    if path.trim().is_empty() {
+        return false;
+    }
+    let list = map.entry(key.to_string()).or_default();
+    if let Some(idx) = list.iter().position(|p| p == path) {
+        list.remove(idx);
+        let became_empty = list.is_empty();
+        if became_empty {
+            map.remove(key);
+        }
+        false
+    } else {
+        list.push(path.to_string());
+        true
+    }
+}
+
+/// 幂等加入收藏（收藏夹右上角 "+" 用：已收藏当前目录时不误删）。
+fn fav_add_in_map(map: &mut BTreeMap<String, Vec<String>>, key: &str, path: &str) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let list = map.entry(key.to_string()).or_default();
+    if !list.iter().any(|p| p == path) {
+        list.push(path.to_string());
+    }
+}
+
+fn fav_file_path() -> Option<PathBuf> {
+    // 单测环境绝不读写用户真实配置目录。
+    if cfg!(test) {
+        return None;
+    }
+    crate::settings::local_data_dir().map(|d| d.join(FAV_FILE_NAME))
+}
+
+fn fav_store_mutex() -> &'static Mutex<BTreeMap<String, Vec<String>>> {
+    static FAV_STORE: OnceLock<Mutex<BTreeMap<String, Vec<String>>>> = OnceLock::new();
+    FAV_STORE.get_or_init(|| {
+        let loaded = fav_file_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|text| serde_json::from_str::<BTreeMap<String, Vec<String>>>(&text).ok());
+        if let Some(p) = fav_file_path() {
+            if p.exists() && loaded.is_none() {
+                log::warn!("ssh favorites file unreadable: {}", p.display());
+            }
+        }
+        Mutex::new(loaded.unwrap_or_default())
+    })
+}
+
+fn fav_persist_locked(map: &BTreeMap<String, Vec<String>>) {
+    let Some(path) = fav_file_path() else { return };
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            log::warn!("create ssh favorites dir failed: {e}");
+            return;
+        }
+    }
+    match serde_json::to_string_pretty(map) {
+        Ok(json) => {
+            if let Err(e) = std::fs::write(&path, json) {
+                log::warn!("write ssh favorites failed: {e}");
+            }
+        }
+        Err(e) => log::warn!("serialize ssh favorites failed: {e}"),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // 渲染：左侧监控栏 + 右上终端 + 右下文件管理
 // ---------------------------------------------------------------------------------------------
@@ -3702,6 +3845,11 @@ impl Render for SessionPane {
                 }
             }
 
+            let favs_now = self.current_favorites();
+            let cur_norm_for_fav = canonical_dir_str(&self.remote_dir, &self.home_dir_hint());
+            let cur_fav_on = favs_now.iter().any(|p| p == &cur_norm_for_fav);
+            let fav_btn_target = cur_norm_for_fav.clone();
+
             let path_bar = h_flex()
                 .flex_shrink_0()
                 .items_center()
@@ -3720,6 +3868,21 @@ impl Render for SessionPane {
                         .child(if self.fs_busy { "加载中…" } else { "" }),
                 )
                 .child(icon_btn("fs-refresh", L::RefreshCw, "刷新", &p).on_click(cx.listener(|this, _, window, cx| this.refresh_files(window, cx))))
+                .child(
+                    div()
+                        .id("fs-fav-current-btn")
+                        .size(px(26.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme::RADIUS_SM)
+                        .cursor_pointer()
+                        .tooltip(move |_, cx| rf_ui::tooltip::label(if cur_fav_on { "取消收藏当前目录" } else { "收藏当前目录到左侧收藏夹" }, cx))
+                        .hover(|s| s.bg(p.hover))
+                        .child(Icon::new(L::Star).size(px(15.)).text_color(if cur_fav_on { rgb(0xe3a72f).into() } else { p.text_secondary }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_favorite_path(&fav_btn_target, cx))),
+                )
                 .child(icon_btn("fs-upload", L::Upload, "上传本机文件/文件夹到当前目录（也可直接拖入下方）", &p).on_click(cx.listener(|this, _, window, cx| this.pick_and_upload(window, cx))))
                 .child(icon_btn("fs-download", L::Download, "下载选中项到本机", &p).on_click(cx.listener(|this, _, window, cx| this.download_selected(window, cx))))
                 .child(icon_btn("fs-pack-up", L::Package, "打包上传：本地压缩 → SFTP 上传 → 远端自动解压（适合大量小文件/文件夹）", &p).on_click(cx.listener(|this, _, window, cx| this.start_pack_upload_dialog(window, cx))))
@@ -3748,6 +3911,124 @@ impl Render for SessionPane {
             let current_norm = canonical_dir_str(&self.remote_dir, &home_path);
             let roots: Vec<(String, String)> = vec![(home_path, "家目录".to_string()), ("/".to_string(), "/ 根目录".to_string())];
             let flat_nodes = flatten_tree_nodes(&roots, &self.tree_expanded, &self.tree_children, &self.tree_loading);
+
+            // 收藏夹分组（固定在目录树上方，样式对齐本地侧栏「已固定」）
+            let fav_open = self.fav_open;
+            let fav_count = favs_now.len();
+            let plus_target = cur_norm_for_fav.clone();
+            let fav_header = h_flex()
+                .id("ssh-fav-header")
+                .h(px(30.))
+                .px_2()
+                .items_center()
+                .gap_1p5()
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .child(Icon::new(if fav_open { L::ChevronDown } else { L::ChevronRight }).size(px(11.)).text_color(p.text_tertiary))
+                .child(Icon::new(L::Star).size(px(12.)).text_color(rgb(0xe3a72f)))
+                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child("收藏夹"))
+                .when(fav_count > 0, |h| h.child(div().text_xs().text_color(p.text_tertiary).child(format!("({fav_count})"))))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("ssh-fav-add-cur")
+                        .size(px(22.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme::RADIUS_SM)
+                        .cursor_pointer()
+                        .tooltip(|_, cx| rf_ui::tooltip::label("收藏当前所在目录到收藏夹", cx))
+                        .hover(|s| s.bg(p.accent.opacity(0.12)))
+                        .child(Icon::new(L::Plus).size(px(13.)).text_color(p.accent))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.add_favorite_path(&plus_target, cx);
+                        })),
+                );
+
+            let mut fav_section = v_flex().flex_shrink_0().border_b_1().border_color(p.divider).child(fav_header);
+            if fav_open {
+                if favs_now.is_empty() {
+                    fav_section = fav_section.child(
+                        div()
+                            .px_2()
+                            .pt(px(2.))
+                            .pb(px(7.))
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("点右上角 + 收藏当前目录，或右键目录树节点收藏"),
+                    );
+                } else {
+                    let mut fav_list = v_flex().px_1().pb_1().gap(px(1.));
+                    for (idx, fpath) in favs_now.iter().enumerate() {
+                        let active = fpath == &cur_norm_for_fav;
+                        let p_go = fpath.clone();
+                        let p_rm = fpath.clone();
+                        let p_ctx = fpath.clone();
+                        let p_tip = fpath.clone();
+                        let label = fav_label_for_path(fpath);
+                        fav_list = fav_list.child(
+                            h_flex()
+                                .id(("ssh-fav-row", idx))
+                                .h(px(25.))
+                                .pl(px(8.))
+                                .pr(px(4.))
+                                .items_center()
+                                .gap(px(5.))
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .bg(if active { p.selection } else { p.content_bg })
+                                .hover(move |s| s.bg(if active { p.selection } else { p.hover }))
+                                .tooltip(move |_, cx| rf_ui::tooltip::text(p_tip.clone(), cx))
+                                .on_click(cx.listener(move |this, _, window, cx| this.tree_open_node(&p_go, window, cx)))
+                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.fav_context_menu(&p_ctx, window, cx);
+                                }))
+                                .child(Icon::new(if active { L::FolderOpen } else { L::Folder }).size(px(13.)).text_color(rgb(0xe3a72f)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                        .text_color(p.text)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .id(("ssh-fav-rm", idx))
+                                        .size(px(20.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(theme::RADIUS_SM)
+                                        .cursor_pointer()
+                                        .tooltip(|_, cx| rf_ui::tooltip::label("取消收藏此目录", cx))
+                                        .hover(|s| s.bg(p.hover))
+                                        .child(Icon::new(L::Star).size(px(11.)).text_color(rgb(0xe3a72f)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_favorite_path(&p_rm, cx);
+                                        })),
+                                ),
+                        );
+                    }
+                    fav_section = fav_section.child(
+                        div()
+                            .id("ssh-fav-scroll")
+                            .max_h(px(180.))
+                            .overflow_y_scroll()
+                            .child(fav_list),
+                    );
+                }
+            }
 
             let tree_header = h_flex()
                 .h(px(30.))
@@ -4006,6 +4287,7 @@ impl Render for SessionPane {
                             .h_full()
                             .flex_shrink_0()
                             .bg(p.sidebar_bg)
+                            .child(fav_section)
                             .child(tree_header)
                             .child(tree),
                     )
@@ -4633,10 +4915,37 @@ fn open_window_inner(preselect: Option<(Server, Option<String>)>, cx: &mut App) 
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_dir_str, col_at_x, flatten_tree_nodes, history_nav, parent_remote, parse_ls_long_iso, parse_metrics,
+        canonical_dir_str, col_at_x, fav_add_in_map, fav_label_for_path, fav_toggle_in_map, flatten_tree_nodes, history_nav, parent_remote, parse_ls_long_iso, parse_metrics,
         paste_command_text, remove_from_list, selection_text, take_cwd_markers, tree_ancestors, wrap_cwd_script, Server,
     };
-    use std::collections::{HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    #[test]
+    fn favorites_toggle_add_dedup_and_labels() {
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let key = "root@10.0.0.1:22";
+        assert!(fav_toggle_in_map(&mut map, key, "/opt/application"));
+        assert!(fav_toggle_in_map(&mut map, key, "/opt"));
+        assert!(map.get(key).unwrap().contains(&"/opt".to_string()));
+        // 幂等添加不重复、不误删
+        fav_add_in_map(&mut map, key, "/opt/application");
+        assert_eq!(map.get(key).unwrap().len(), 2);
+        // 切换已收藏项则移除，最后一项移除后清理空 key
+        assert!(!fav_toggle_in_map(&mut map, key, "/opt"));
+        assert!(!fav_toggle_in_map(&mut map, key, "/opt/application"));
+        assert!(!map.contains_key(key));
+        // 不触碰其他服务器分组
+        fav_add_in_map(&mut map, "root@10.0.0.2:22", "/data");
+        fav_toggle_in_map(&mut map, key, "/var");
+        assert_eq!(map.get("root@10.0.0.2:22").unwrap(), &vec!["/data".to_string()]);
+        assert_eq!(fav_label_for_path("/opt/application"), "application");
+        assert_eq!(fav_label_for_path("/opt/"), "opt");
+        assert_eq!(fav_label_for_path("/"), "/");
+        // JSON 序列化结构兼容
+        let json = serde_json::to_string(&map).unwrap();
+        let back: BTreeMap<String, Vec<String>> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, map);
+    }
 
     #[test]
     fn tree_ancestors_builds_root_to_self_chain() {
