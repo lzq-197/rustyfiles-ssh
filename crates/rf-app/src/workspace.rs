@@ -1080,6 +1080,18 @@ pub struct Workspace {
     _bulk_sub: Option<Subscription>,
     _palette_sub: Option<Subscription>,
     _quick_jump_sub: Option<Subscription>,
+    // 二次开发：本地待办清单页面状态（独立于 Location，不牵动 rf-core 的位置枚举）
+    pub(crate) todo_open: bool,
+    pub(crate) todo_data: crate::todo::TodoData,
+    pub(crate) todo_cat_sel: String,
+    pub(crate) todo_day_sel: Option<String>,
+    pub(crate) todo_day_anchor_offset: i32,
+    pub(crate) todo_add_cat: String,
+    pub(crate) todo_input: Entity<rf_ui::input::InputState>,
+    pub(crate) todo_due_input: Entity<rf_ui::input::InputState>,
+    // 本地收藏夹路径存在/目录类型缓存：(路径, 是否存在, 是否目录)
+    pub(crate) fav_meta: Vec<(String, bool, bool)>,
+    pub(crate) fav_meta_for: Vec<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -2846,6 +2858,8 @@ impl Workspace {
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Dosya adı")));
 
         let mut subs = Vec::new();
+        let todo_input = cx.new(|cx| rf_ui::input::InputState::new(window, cx).placeholder("输入待办内容，回车快速添加"));
+        let todo_due_input = cx.new(|cx| rf_ui::input::InputState::new(window, cx).placeholder("到期 YYYY-MM-DD"));
         // Intercept before GPUI dispatches BackspaceBack or the input's delete action.
         // Neither action carries the physical key's repeat information.
         let ws = cx.entity().downgrade();
@@ -3248,7 +3262,31 @@ impl Workspace {
             _bulk_sub: None,
             _palette_sub: None,
             _quick_jump_sub: None,
-            _subs: { let mut s = subs; s.push(shelf_sub); s },
+            todo_open: false,
+            todo_data: crate::todo::TodoData::load(),
+            todo_cat_sel: crate::todo::ALL_CATS.to_string(),
+            todo_day_sel: None,
+            todo_day_anchor_offset: 0,
+            todo_add_cat: crate::todo::CAT_UNCAT.to_string(),
+            todo_input: todo_input.clone(),
+            todo_due_input: todo_due_input.clone(),
+            fav_meta: Vec::new(),
+            fav_meta_for: Vec::new(),
+            _subs: {
+                let mut s = subs;
+                s.push(shelf_sub);
+                s.push(cx.subscribe_in(&todo_input, window, |this, _, ev: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = ev {
+                        this.todo_add_from_input(window, cx);
+                    }
+                }));
+                s.push(cx.subscribe_in(&todo_due_input, window, |this, _, ev: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = ev {
+                        this.todo_add_from_input(window, cx);
+                    }
+                }));
+                s
+            },
         };
         // (tabs to open as they were: a window from before a restart, or a session asked for by name, see `open_named_session`)
         let mut saved = None;
@@ -4281,6 +4319,7 @@ impl Workspace {
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.todo_open = false;
         if ix >= self.tabs.len() {
             return;
         }
@@ -5414,6 +5453,7 @@ impl Workspace {
     }
 
     fn navigate(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        self.todo_open = false;
         if matches!(loc, Location::Settings) && let Some(ix) = self.settings_tab_elsewhere(cx) {
             self.activate(ix, window, cx);
             return;
@@ -10333,6 +10373,92 @@ impl Workspace {
             }
         }
         col = self.append_tree(col, &cur, shown_elsewhere, rail, p, cx);
+        // 本地「收藏夹」分组：固定在「驱动器」正上方，收藏本机文件夹与文件；支持标题 +、右键与拖拽添加
+        if !rail {
+            let fav_folded = folded("favplaces");
+            let fav_plus = h_flex()
+                .id("sb-favplaces-add")
+                .size(px(20.))
+                .mr_1()
+                .justify_center()
+                .items_center()
+                .rounded(theme::RADIUS_SM)
+                .cursor_pointer()
+                .text_color(p.text_secondary)
+                .hover(|s| s.bg(p.hover))
+                .child(Icon::new(L::Plus).size(px(13.)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        let loc_now = this.active_tab().read(cx).location();
+                        if let Location::Path(dir) = loc_now {
+                            crate::fav_places::add_many_in_app(vec![dir.to_path_buf()], cx);
+                            cx.notify();
+                            return;
+                        }
+                        crate::prompt::show(
+                            "添加到收藏夹",
+                            Some("输入本机文件夹或文件的完整路径".to_string()),
+                            Some(("".to_string(), "如 D:\\work\\notes.txt".to_string())),
+                            vec![
+                                crate::prompt::Button::new("添加", crate::prompt::Kind::Primary, |val, _, cx| {
+                                    let s = val.unwrap_or_default().trim().to_string();
+                                    if s.is_empty() {
+                                        return Err("路径不能为空".to_string());
+                                    }
+                                    let p = PathBuf::from(&s);
+                                    if !p.exists() {
+                                        return Err("该路径在电脑上不存在".to_string());
+                                    }
+                                    crate::fav_places::add_many_in_app(vec![p], cx);
+                                    Ok(())
+                                }),
+                                crate::prompt::Button::cancel(),
+                            ],
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .into_any_element();
+            col = col.child(self.sidebar_fold_with(
+                header("收藏夹"),
+                "收藏夹",
+                "favplaces",
+                fav_folded,
+                rail,
+                Some(fav_plus),
+                p,
+                cx,
+            ));
+            if !fav_folded {
+                let fav_rows = self.render_local_fav_rows(&cur, p, cx);
+                let fav_drop_bg = p.accent.opacity(0.1);
+                let mut fav_box = v_flex()
+                    .w_full()
+                    .pb(px(2.))
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(fav_drop_bg))
+                    .on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
+                        let raw = paths.paths().to_vec();
+                        crate::fav_places::add_many_in_app(raw, cx);
+                        cx.notify();
+                    }));
+                if fav_rows.is_empty() {
+                    fav_box = fav_box.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("右键文件可收藏，或拖入此处"),
+                    );
+                } else {
+                    fav_box = fav_box.children(fav_rows);
+                }
+                col = col.child(fav_box);
+            }
+        }
         // the user's own places of the Drives section, after the drives (issue 408)
         let drive_places: Vec<PathBuf> = if shown("drives") { cx.global::<crate::settings::Settings>().drive_places.clone() } else { Vec::new() };
         // network drives under Network instead (discussion 1174): their rows are made with the others and put there below
@@ -10737,6 +10863,8 @@ impl Workspace {
                 bottom.push(row.into_any_element());
             }
         }
+        // 待办清单入口：固定在回收站上方，带未完成数角标
+        bottom.push(self.render_todo_sidebar_entry(p, rail, cx));
         // (it can be left out, Settings › Appearance › Sidebar sections: discussion 720)
         if bin_layout.recycle_in_list || bin_layout.recycle_at_bottom {
             let row = self.sidebar_item(
@@ -10874,6 +11002,195 @@ impl Workspace {
     /// that is expanded or not.
     fn sidebar_fold(&self, heading: Div, name: &'static str, key: &'static str, folded: bool, rail: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         self.sidebar_fold_with(heading, name, key, folded, rail, None, p, cx)
+    }
+
+    /// 本地收藏夹：后台刷新存在/目录状态缓存，避免每帧 UI 线程 stat。
+    fn ensure_local_fav_meta(&mut self, cx: &mut Context<Self>) {
+        let favs = cx.global::<crate::settings::Settings>().favorite_places.clone();
+        if favs == self.fav_meta_for {
+            return;
+        }
+        self.fav_meta = favs
+            .iter()
+            .map(|s| {
+                self.fav_meta
+                    .iter()
+                    .find(|(k, _, _)| k.eq_ignore_ascii_case(s))
+                    .cloned()
+                    .unwrap_or_else(|| (s.clone(), true, true))
+            })
+            .collect();
+        self.fav_meta_for = favs.clone();
+        cx.spawn(async move |this, cx| {
+            let work = cx
+                .background_spawn(async move {
+                    favs.iter()
+                        .map(|s| {
+                            let p = PathBuf::from(s);
+                            let ex = p.exists();
+                            (s.clone(), ex, ex && p.is_dir())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.fav_meta_for.len() == work.len()
+                    && ws.fav_meta_for.iter().zip(work.iter()).all(|(a, (s, _, _))| a.eq_ignore_ascii_case(s))
+                {
+                    ws.fav_meta = work;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn local_fav_menu(&self, s: &str, exists: bool, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, MenuIcon};
+        let mut items: Vec<Item> = Vec::new();
+        let pb = PathBuf::from(s);
+        if exists && is_dir {
+            let me = cx.entity().downgrade();
+            let pb_go = pb.clone();
+            items.push(Item::action("进入此目录", MenuIcon::Lucide(L::FolderOpen), move |w, cx| {
+                let _ = me.update(cx, |ws, cx| {
+                    ws.todo_open = false;
+                    ws.navigate(Location::Path(pb_go.clone()), w, cx);
+                });
+            }));
+            let me2 = cx.entity().downgrade();
+            let pb_tab = pb.clone();
+            items.push(Item::action("在新标签打开", MenuIcon::Lucide(L::Plus), move |w, cx| {
+                let _ = me2.update(cx, |ws, cx| {
+                    ws.todo_open = false;
+                    ws.open_place_tab(Location::Path(pb_tab.clone()), false, w, cx);
+                });
+            }));
+        } else if exists {
+            if let Some(parent) = pb.parent().map(|p| p.to_path_buf()) {
+                let me = cx.entity().downgrade();
+                let name = pb.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                items.push(Item::action("定位到所在目录并选中", MenuIcon::Lucide(L::FolderOpen), move |w, cx| {
+                    let parent2 = parent.clone();
+                    let name2 = name.clone();
+                    let _ = me.update(cx, |ws, cx| {
+                        ws.todo_open = false;
+                        ws.navigate(Location::Path(parent2), w, cx);
+                        if !name2.is_empty() {
+                            ws.active_tab().update(cx, |v, cx| v.select_now(name2, cx));
+                        }
+                    });
+                }));
+            }
+            let pb_open = pb.clone();
+            items.push(Item::action("直接打开", MenuIcon::Lucide(L::ArrowRight), move |_, _| {
+                let p = pb_open.clone();
+                std::thread::spawn(move || {
+                    let _ = rf_win::openrules::open(&p);
+                });
+            }));
+        }
+        {
+            let path_s = s.to_string();
+            items.push(Item::action("复制完整路径", MenuIcon::Lucide(L::Copy), move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(path_s.clone()));
+            }));
+        }
+        items.push(Item::Separator);
+        {
+            let pb_rm = pb.clone();
+            items.push(Item::action("移出收藏夹", MenuIcon::Lucide(L::X), move |_, cx| {
+                crate::fav_places::remove_one_in_app(&pb_rm, cx);
+            }));
+        }
+        crate::fluent_menu::show(
+            crate::fluent_menu::Menu { quick: Vec::new(), items },
+            window.mouse_position(),
+            window,
+            cx,
+        );
+    }
+
+    fn render_local_fav_rows(&mut self, cur: &Location, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        self.ensure_local_fav_meta(cx);
+        let meta = self.fav_meta.clone();
+        let mut out: Vec<AnyElement> = Vec::new();
+        for (i, (s, exists, is_dir)) in meta.into_iter().enumerate() {
+            let pb = PathBuf::from(&s);
+            let label = crate::fav_places::label_for(&pb);
+            let active = exists && is_dir && matches!(cur, Location::Path(cp) if crate::fav_places::same_path(cp, &pb));
+            let icon_el = if is_dir {
+                Icon::new(L::Folder).size(px(15.))
+            } else {
+                Icon::new(L::FileText).size(px(15.))
+            };
+            let s_menu = s.clone();
+            out.push(
+                h_flex()
+                    .id(("sb-favplace", i))
+                    .h(px(28.))
+                    .px_2()
+                    .mx(px(2.))
+                    .items_center()
+                    .gap_2()
+                    .rounded(theme::RADIUS_SM)
+                    .cursor_pointer()
+                    .when(active, |d| d.bg(p.selection))
+                    .when(!active, |d| d.hover(|s| s.bg(p.hover)))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(if !exists { p.text_tertiary } else if is_dir { p.accent } else { p.text_secondary })
+                            .child(icon_el),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_xs()
+                            .text_color(if !exists { p.text_tertiary } else if active { p.text } else { p.text_secondary })
+                            .child(if exists { label } else { format!("{label}（已失效）") }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if !exists {
+                                crate::prompt::notice("收藏夹", format!("路径不存在或已被移动：\n{s}"), window, cx);
+                                return;
+                            }
+                            this.todo_open = false;
+                            if is_dir {
+                                let loc = Location::Path(pb.clone());
+                                let on = cx.global::<crate::settings::Settings>().sidebar_in_new_tab;
+                                if !ev.modifiers.control && !this.click_opens_tab(on, &loc, cx) {
+                                    this.navigate(loc, window, cx);
+                                } else if ev.click_count < 2 {
+                                    this.open_place_tab(loc, ev.modifiers.shift, window, cx);
+                                }
+                            } else if let Some(parent) = pb.parent().map(|p| p.to_path_buf()) {
+                                let name = pb.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                                this.navigate(Location::Path(parent), window, cx);
+                                if !name.is_empty() {
+                                    this.active_tab().update(cx, |v, cx| v.select_now(name, cx));
+                                }
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.local_fav_menu(&s_menu, exists, is_dir, window, cx);
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out
     }
 
     /// [`sidebar_fold`](Self::sidebar_fold) with a button of its own before the chevron.
@@ -13139,7 +13456,7 @@ impl Render for Workspace {
         let (top_commandbar, content_commandbar) = if windows_theme && !over_list { (commandbar, None) } else { (None, commandbar) };
         // the filter strip acts on the tab's list: a page without one (Settings…, and Home even when it keeps the command bar) does
         // not show it; it is still open and comes back with a page that has a list
-        let filter_strip = if shows_files { self.render_filter_bar(&p, window, cx) } else { None };
+        let filter_strip = if shows_files && !self.todo_open { self.render_filter_bar(&p, window, cx) } else { None };
         // Adaptive layout (as Files does): a narrow window gives the list its room first by
         // hiding the preview, then the sidebar. The settings themselves are not changed.
         let side_w = if self.sidebar_rail { RAIL_W } else { self.sidebar_w };
@@ -14098,7 +14415,7 @@ impl Render for Workspace {
                             .when(!windows_theme && !compact, |d| d.mr_2().rounded(theme::RADIUS).border_1().border_color(p.border))
                             .when(left_inset > 0., |d| d.ml_2())
                             .when(!windows_theme && compact, |d| d.rounded_tl(theme::RADIUS).border_l_1().border_t_1().border_color(p.border))
-                            .children(content_commandbar)
+                            .when(!self.todo_open, |d| d.children(content_commandbar))
                             .children(filter_strip)
                             // (in the Open / Save dialog, a click in the list is the user's own pick: PickSession::touched)
                             .child(div().flex_1().min_h_0().flex().flex_col().when(self.picker.is_some(), |d| {
@@ -14107,7 +14424,7 @@ impl Render for Workspace {
                                         s.touched.set(true);
                                     }
                                 }))
-                            }).child(main_row))
+                            }).child(if self.todo_open { self.render_todo_page(&p, window, cx) } else { main_row }))
                             // the floating card of a running operation (Settings → Aktarım ilerlemesi → Yüzen kart)
                             .children(cards)
                             .children(tip_strip)

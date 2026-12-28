@@ -735,6 +735,20 @@ impl FolderView {
             let label = if listed { t!("Sürücüler bölümünden kaldır") } else { t!("Sürücüler bölümüne ekle") };
             v.push(Item::action(label, icon(L::HardDrive), move |_, cx| crate::places::toggle_drive_place(d.clone(), cx)));
         }
+        // 本地收藏夹（驱动器上方分组）：支持文件夹与文件、多选；压缩包内或 FTP 虚拟路径不加入
+        if !in_archive {
+            let fav_paths: Vec<PathBuf> = items
+                .iter()
+                .filter(|p| crate::archive_view::split(p).is_none() && !rf_win::ftp::is_ftp(p) && p.parent().is_some())
+                .cloned()
+                .collect();
+            if !fav_paths.is_empty() {
+                let listed = crate::fav_places::all_fav(&cx.global::<crate::settings::Settings>().favorite_places, &fav_paths);
+                let label = if listed { "移出收藏夹" } else { "添加到收藏夹" };
+                let paths_move = fav_paths.clone();
+                v.push(Item::action(label, icon(L::Star), move |_, cx| crate::fav_places::toggle_paths_in_app(paths_move.clone(), cx)));
+            }
+        }
         // the sidebar's folder groups, while they are on: Add to group, Remove from group. In the short menu too, beside Pin to
         // sidebar: they are there only for a user who switched the groups on, to fill them as quickly as OneCommander's
         if single_dir && crate::archive_view::split(&target_dir).is_none() && target_dir.parent().is_some() {

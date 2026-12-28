@@ -1297,6 +1297,9 @@ pub struct Settings {
     /// a share used every day).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub drive_places: Vec<std::path::PathBuf>,
+    /// 本地「收藏夹」分组的目录与文件完整路径（驱动器上方，跨目录/文件收藏；与 SSH 收藏夹分离）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub favorite_places: Vec<String>,
     /// The picture chosen for such a folder (issue 408: "set an icon (or glyph) for each folder that is added to the list as a
     /// Drive"), by its key in `places::DRIVE_PLACE_ICONS`; a folder not named here has the folder's.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2807,6 +2810,7 @@ impl Default for Settings {
             sidebar_hidden: Vec::new(),
             sidebar_folded: Vec::new(),
             drive_places: Vec::new(),
+            favorite_places: Vec::new(),
             sidebar_groups: Vec::new(),
             sidebar_groups_on: false,
             projects_on: false,

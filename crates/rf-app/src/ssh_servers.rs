@@ -1979,6 +1979,9 @@ pub struct SessionPane {
     tree_loading: HashSet<String>,
     tree_w: f32,
     fav_open: bool,
+    pending_select_name: Option<String>,
+    fav_is_dir: HashMap<String, bool>,
+    fav_kinds_probing: bool,
     left_w: f32,
     bottom_h: f32,
     term_sel: Option<((usize, usize), (usize, usize))>,
@@ -2056,6 +2059,9 @@ impl SessionPane {
             tree_loading: HashSet::new(),
             tree_w: 210.0,
             fav_open: true,
+            pending_select_name: None,
+            fav_is_dir: HashMap::new(),
+            fav_kinds_probing: false,
             left_w: 212.0,
             bottom_h: 320.0,
             term_sel: None,
@@ -2398,10 +2404,14 @@ impl SessionPane {
                             if let Some(nc) = new_cwd {
                                 let changed = nc != v.cwd;
                                 v.cwd = nc.clone();
-                                if changed {
-                                    v.remote_dir = nc.clone();
+                                if rc != 0 {
+                                    v.pending_select_name = None;
+                                }
+                                if changed || v.pending_select_name.is_some() {
                                     v.load_dir(nc, window, cx);
                                 }
+                            } else if rc != 0 {
+                                v.pending_select_name = None;
                             }
                         }
                         Err(e) => v.on_error(&srv, e, window, cx),
@@ -2460,6 +2470,13 @@ impl SessionPane {
                             v.tree_children.insert(norm_dir.clone(), subdirs);
                             v.entries = rows;
                             v.fs_status = String::new();
+                            if let Some(want) = v.pending_select_name.take() {
+                                if let Some(idx) = v.entries.iter().position(|r| !r.is_dir && r.name == want) {
+                                    v.sel_file = Some(idx);
+                                } else {
+                                    v.fs_status = format!("未找到目标文件：{want}");
+                                }
+                            }
                         }
                         Err(e) => {
                             v.fs_status = e.to_string();
@@ -2557,26 +2574,86 @@ impl SessionPane {
         self.jump_to(path, window, cx);
     }
 
-    fn toggle_favorite_path(&mut self, path: &str, cx: &mut Context<Self>) {
-        let norm = canonical_dir_str(path, &self.home_dir_hint());
+    fn fav_norm(&self, path: &str) -> String {
+        fav_clean_path(path, &self.home_dir_hint())
+    }
+
+    fn toggle_favorite_kind(&mut self, path: &str, is_dir: bool, cx: &mut Context<Self>) {
+        let norm = self.fav_norm(path);
         let key = fav_server_key(&self.server);
-        {
+        let added = {
             let mut guard = fav_store_mutex().lock().unwrap_or_else(|e| e.into_inner());
-            fav_toggle_in_map(&mut guard, &key, &norm);
+            let added = fav_toggle_in_map(&mut guard, &key, &norm);
             fav_persist_locked(&guard);
+            added
+        };
+        if added {
+            self.fav_is_dir.insert(norm, is_dir);
+        } else {
+            self.fav_is_dir.remove(&norm);
         }
         cx.notify();
     }
 
+    fn toggle_favorite_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.toggle_favorite_kind(path, true, cx);
+    }
+
     fn add_favorite_path(&mut self, path: &str, cx: &mut Context<Self>) {
-        let norm = canonical_dir_str(path, &self.home_dir_hint());
+        let norm = self.fav_norm(path);
         let key = fav_server_key(&self.server);
         {
             let mut guard = fav_store_mutex().lock().unwrap_or_else(|e| e.into_inner());
             fav_add_in_map(&mut guard, &key, &norm);
             fav_persist_locked(&guard);
         }
+        self.fav_is_dir.insert(norm, true);
         cx.notify();
+    }
+
+    /// 点击树内虚拟收藏夹的子项：目录直接 cd；文件 cd 到其父目录并在列表加载后选中该文件。
+    fn open_favorite_item(&mut self, path: &str, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let norm = self.fav_norm(path);
+        let (cmd, sel) = fav_cd_plan(&norm, is_dir, &self.cwd);
+        self.pending_select_name = sel;
+        self.submit_command(cmd, window, cx);
+    }
+
+    /// 对从磁盘恢复、尚未判别类型的收藏路径，一次后台命令批量探测是否目录（老数据兼容）。
+    fn ensure_fav_kinds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fav_kinds_probing {
+            return;
+        }
+        let missing: Vec<String> = self.current_favorites().into_iter().filter(|p| !self.fav_is_dir.contains_key(p)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        self.fav_kinds_probing = true;
+        let script = fav_kinds_script(&missing);
+        let server = self.server.clone();
+        let (tx, mut rx) = mpsc::unbounded::<String>();
+        std::thread::Builder::new()
+            .name("rf-ssh-fav-kinds".into())
+            .spawn(move || {
+                let out = run_exec(&server, &script).map(|o| o.stdout).unwrap_or_default();
+                let _ = tx.unbounded_send(out);
+            })
+            .ok();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            if let Some(out) = rx.next().await {
+                let _ = this.update_in(cx, |v, _, cx| {
+                    v.fav_kinds_probing = false;
+                    let flags = parse_fav_dir_flags(&out, missing.len());
+                    for (p, f) in missing.iter().zip(flags) {
+                        if let Some(is_d) = f {
+                            v.fav_is_dir.entry(p.clone()).or_insert(is_d);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        });
+        self._tasks.push(task);
     }
 
     fn current_favorites(&self) -> Vec<String> {
@@ -2585,18 +2662,44 @@ impl SessionPane {
         guard.get(&key).cloned().unwrap_or_default()
     }
 
-    fn fav_context_menu(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn fav_context_menu(&mut self, path: &str, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
         let mut items = Vec::new();
         let me_open = me.clone();
         let p_open = path.to_string();
-        items.push(crate::fluent_menu::Item::action("进入此目录", crate::fluent_menu::MenuIcon::Lucide(L::FolderOpen), move |window, cx| {
-            let _ = me_open.update(cx, |v, cx| v.tree_open_node(&p_open, window, cx));
+        items.push(crate::fluent_menu::Item::action(if is_dir { "cd 到此目录" } else { "进入所在目录并选中该文件" }, crate::fluent_menu::MenuIcon::Lucide(L::FolderOpen), move |window, cx| {
+            let _ = me_open.update(cx, |v, cx| v.open_favorite_item(&p_open, is_dir, window, cx));
         }));
         let me_del = me;
         let p_del = path.to_string();
         items.push(crate::fluent_menu::Item::action("取消收藏", crate::fluent_menu::MenuIcon::Lucide(L::Star), move |_, cx| {
-            let _ = me_del.update(cx, |v, cx| v.toggle_favorite_path(&p_del, cx));
+            let _ = me_del.update(cx, |v, cx| v.toggle_favorite_kind(&p_del, is_dir, cx));
+        }));
+        crate::fluent_menu::show(crate::fluent_menu::Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+    }
+
+    fn fav_root_context_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        let mut items = Vec::new();
+        let me_add = me.clone();
+        let cur = self.fav_norm(&self.remote_dir);
+        items.push(crate::fluent_menu::Item::action("收藏当前所在目录", crate::fluent_menu::MenuIcon::Lucide(L::Star), move |_, cx| {
+            let _ = me_add.update(cx, |v, cx| v.add_favorite_path(&cur, cx));
+        }));
+        items.push(crate::fluent_menu::Item::action("清空本服务器收藏夹", crate::fluent_menu::MenuIcon::Lucide(L::Trash), move |_, cx| {
+            let _ = me.update(cx, |v, cx| {
+                let key = fav_server_key(&v.server);
+                let old = {
+                    let mut guard = fav_store_mutex().lock().unwrap_or_else(|e| e.into_inner());
+                    let old = guard.remove(&key).unwrap_or_default();
+                    fav_persist_locked(&guard);
+                    old
+                };
+                for p in old {
+                    v.fav_is_dir.remove(&p);
+                }
+                cx.notify();
+            });
         }));
         crate::fluent_menu::show(crate::fluent_menu::Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
     }
@@ -2980,6 +3083,16 @@ impl SessionPane {
                 let _ = me_act.update(cx, |v, cx| v.enter_subdir(&name_open, window, cx));
             }));
         }
+        {
+            let full_path = self.fav_norm(&join_remote(&self.remote_dir, &name));
+            let fav_is_dir = self.entries[idx].is_dir;
+            let already_fav = self.current_favorites().iter().any(|p| p == &full_path);
+            let me_fav = me.clone();
+            let p_fav = full_path.clone();
+            items.push(crate::fluent_menu::Item::action(if already_fav { "取消收藏" } else if fav_is_dir { "收藏此目录" } else { "收藏此文件" }, crate::fluent_menu::MenuIcon::Lucide(L::Star), move |_, cx| {
+                let _ = me_fav.update(cx, |v, cx| v.toggle_favorite_kind(&p_fav, fav_is_dir, cx));
+            }));
+        }
         let me_dl = me.clone();
         items.push(crate::fluent_menu::Item::action("下载", crate::fluent_menu::MenuIcon::Lucide(L::Download), move |window, cx| {
             let _ = me_dl.update(cx, |v, cx| v.download_selected(window, cx));
@@ -3236,6 +3349,58 @@ fn fav_label_for_path(path: &str) -> String {
         return "/".to_string();
     }
     t.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or(t).to_string()
+}
+
+/// 收藏夹路径规范化：展开 ~ 与相对路径、去掉末尾斜杠（根目录 "/" 保留）。
+fn fav_clean_path(path: &str, home: &str) -> String {
+    let c = canonical_dir_str(path, home);
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in c.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// 计算点击收藏项时发给终端的 cd 命令，以及需要额外选中的文件名（文件项）。
+fn fav_cd_plan(path: &str, is_dir: bool, cwd: &str) -> (String, Option<String>) {
+    let clean = if path.len() > 1 { path.trim_end_matches('/') } else { path };
+    if is_dir {
+        return (format!("cd {}", shell_quote(clean)), None);
+    }
+    let (parent, name) = match clean.rfind('/') {
+        Some(0) => ("/", &clean[1..]),
+        Some(i) => (&clean[..i], &clean[i + 1..]),
+        None => (if cwd.starts_with('/') { cwd } else { "/root" }, clean),
+    };
+    (format!("cd {}", shell_quote(parent)), Some(name.to_string()))
+}
+
+/// 批量探测收藏路径是否目录的 shell 脚本：每个路径输出一行 1 或 0。
+fn fav_kinds_script(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("if [ -d {} ]; then echo 1; else echo 0; fi", shell_quote(p)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 解析 fav_kinds_script 的输出，逐位置对齐（非 0/1 行忽略，数量不足补 None）。
+fn parse_fav_dir_flags(stdout: &str, count: usize) -> Vec<Option<bool>> {
+    let parsed: Vec<Option<bool>> = stdout
+        .lines()
+        .filter_map(|l| match l.trim() {
+            "1" => Some(Some(true)),
+            "0" => Some(Some(false)),
+            _ => None,
+        })
+        .collect();
+    (0..count).map(|i| parsed.get(i).copied().flatten()).collect()
 }
 
 /// 切换收藏状态：原本已收藏则移除并返回 false；原本未收藏则加入并返回 true。
@@ -3912,123 +4077,10 @@ impl Render for SessionPane {
             let roots: Vec<(String, String)> = vec![(home_path, "家目录".to_string()), ("/".to_string(), "/ 根目录".to_string())];
             let flat_nodes = flatten_tree_nodes(&roots, &self.tree_expanded, &self.tree_children, &self.tree_loading);
 
-            // 收藏夹分组（固定在目录树上方，样式对齐本地侧栏「已固定」）
+            // 虚拟「收藏夹」根节点：置于目录树内部、「家目录」上方；展开只显示当前服务器收藏的条目，不发 SFTP 请求。
+            self.ensure_fav_kinds(window, cx);
             let fav_open = self.fav_open;
             let fav_count = favs_now.len();
-            let plus_target = cur_norm_for_fav.clone();
-            let fav_header = h_flex()
-                .id("ssh-fav-header")
-                .h(px(30.))
-                .px_2()
-                .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .hover(|s| s.bg(p.hover))
-                .child(Icon::new(if fav_open { L::ChevronDown } else { L::ChevronRight }).size(px(11.)).text_color(p.text_tertiary))
-                .child(Icon::new(L::Star).size(px(12.)).text_color(rgb(0xe3a72f)))
-                .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text_secondary).child("收藏夹"))
-                .when(fav_count > 0, |h| h.child(div().text_xs().text_color(p.text_tertiary).child(format!("({fav_count})"))))
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .id("ssh-fav-add-cur")
-                        .size(px(22.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme::RADIUS_SM)
-                        .cursor_pointer()
-                        .tooltip(|_, cx| rf_ui::tooltip::label("收藏当前所在目录到收藏夹", cx))
-                        .hover(|s| s.bg(p.accent.opacity(0.12)))
-                        .child(Icon::new(L::Plus).size(px(13.)).text_color(p.accent))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.add_favorite_path(&plus_target, cx);
-                        })),
-                );
-
-            let mut fav_section = v_flex().flex_shrink_0().border_b_1().border_color(p.divider).child(fav_header);
-            if fav_open {
-                if favs_now.is_empty() {
-                    fav_section = fav_section.child(
-                        div()
-                            .px_2()
-                            .pt(px(2.))
-                            .pb(px(7.))
-                            .text_xs()
-                            .text_color(p.text_tertiary)
-                            .child("点右上角 + 收藏当前目录，或右键目录树节点收藏"),
-                    );
-                } else {
-                    let mut fav_list = v_flex().px_1().pb_1().gap(px(1.));
-                    for (idx, fpath) in favs_now.iter().enumerate() {
-                        let active = fpath == &cur_norm_for_fav;
-                        let p_go = fpath.clone();
-                        let p_rm = fpath.clone();
-                        let p_ctx = fpath.clone();
-                        let p_tip = fpath.clone();
-                        let label = fav_label_for_path(fpath);
-                        fav_list = fav_list.child(
-                            h_flex()
-                                .id(("ssh-fav-row", idx))
-                                .h(px(25.))
-                                .pl(px(8.))
-                                .pr(px(4.))
-                                .items_center()
-                                .gap(px(5.))
-                                .rounded(px(3.))
-                                .cursor_pointer()
-                                .bg(if active { p.selection } else { p.content_bg })
-                                .hover(move |s| s.bg(if active { p.selection } else { p.hover }))
-                                .tooltip(move |_, cx| rf_ui::tooltip::text(p_tip.clone(), cx))
-                                .on_click(cx.listener(move |this, _, window, cx| this.tree_open_node(&p_go, window, cx)))
-                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.fav_context_menu(&p_ctx, window, cx);
-                                }))
-                                .child(Icon::new(if active { L::FolderOpen } else { L::Folder }).size(px(13.)).text_color(rgb(0xe3a72f)))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                        .text_color(p.text)
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(label),
-                                )
-                                .child(
-                                    div()
-                                        .id(("ssh-fav-rm", idx))
-                                        .size(px(20.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(theme::RADIUS_SM)
-                                        .cursor_pointer()
-                                        .tooltip(|_, cx| rf_ui::tooltip::label("取消收藏此目录", cx))
-                                        .hover(|s| s.bg(p.hover))
-                                        .child(Icon::new(L::Star).size(px(11.)).text_color(rgb(0xe3a72f)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_favorite_path(&p_rm, cx);
-                                        })),
-                                ),
-                        );
-                    }
-                    fav_section = fav_section.child(
-                        div()
-                            .id("ssh-fav-scroll")
-                            .max_h(px(180.))
-                            .overflow_y_scroll()
-                            .child(fav_list),
-                    );
-                }
-            }
 
             let tree_header = h_flex()
                 .h(px(30.))
@@ -4055,6 +4107,125 @@ impl Render for SessionPane {
                 );
 
             let mut tree = v_flex().id("ssh-dir-tree").flex_1().min_h_0().px_1().py_1().gap(px(1.)).overflow_y_scroll();
+            // 虚拟收藏夹根行（家目录上方）
+            tree = tree.child(
+                h_flex()
+                    .id("ssh-tree-fav-root")
+                    .w_full()
+                    .h(px(25.))
+                    .pl(px(2.))
+                    .pr(px(6.))
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .bg(p.hover.opacity(0.35))
+                    .hover(|s| s.bg(p.hover))
+                    .tooltip(|_, cx| rf_ui::tooltip::text("虚拟收藏夹：点击目录自动 cd 并同步文件列表，点击文件进入所在目录并选中（每台服务器独立）", cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.fav_open = !this.fav_open;
+                        cx.notify();
+                    }))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.fav_root_context_menu(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .id("ssh-tree-fav-root-tw")
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.fav_open = !this.fav_open;
+                                cx.notify();
+                            }))
+                            .child(Icon::new(if fav_open { L::ChevronDown } else { L::ChevronRight }).size(px(11.)).text_color(p.text_tertiary)),
+                    )
+                    .child(Icon::new(L::Star).size(px(13.)).text_color(rgb(0xd9a020)))
+                    .child(div().flex_1().min_w_0().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.text).child("收藏夹"))
+                    .child(div().text_xs().text_color(p.text_tertiary).child(format!("({fav_count})"))),
+            );
+            if fav_open {
+                if favs_now.is_empty() {
+                    tree = tree.child(
+                        div()
+                            .pl(px(26.))
+                            .pr(px(6.))
+                            .py(px(3.))
+                            .text_xs()
+                            .text_color(p.text_tertiary)
+                            .child("右键目录/文件可收藏"),
+                    );
+                } else {
+                    for (fidx, fpath) in favs_now.iter().enumerate() {
+                        let is_dir = self.fav_is_dir.get(fpath).copied().unwrap_or(true);
+                        let active = is_dir && fpath == &current_norm;
+                        let p_go = fpath.clone();
+                        let p_rm = fpath.clone();
+                        let p_ctx = fpath.clone();
+                        let p_tip = fpath.clone();
+                        let label = fav_label_for_path(fpath);
+                        tree = tree.child(
+                            h_flex()
+                                .id(("ssh-tree-fav-child", fidx))
+                                .w_full()
+                                .h(px(25.))
+                                .pl(px(18.))
+                                .pr(px(6.))
+                                .items_center()
+                                .gap(px(4.))
+                                .rounded(px(3.))
+                                .cursor_pointer()
+                                .bg(if active { p.selection } else { p.content_bg })
+                                .hover(move |s| s.bg(if active { p.selection } else { p.hover }))
+                                .tooltip(move |_, cx| rf_ui::tooltip::text(p_tip.clone(), cx))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_favorite_item(&p_go, is_dir, window, cx);
+                                }))
+                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.fav_context_menu(&p_ctx, is_dir, window, cx);
+                                }))
+                                .child(Icon::new(if is_dir { if active { L::FolderOpen } else { L::Folder } } else { L::FileText }).size(px(13.)).text_color(if is_dir { rgb(0xe3a72f).into() } else { p.text_tertiary }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                        .text_color(p.text)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .id(("ssh-tree-fav-rm", fidx))
+                                        .size(px(18.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(theme::RADIUS_SM)
+                                        .cursor_pointer()
+                                        .tooltip(|_, cx| rf_ui::tooltip::label("取消收藏", cx))
+                                        .hover(|s| s.bg(p.hover))
+                                        .child(Icon::new(L::Star).size(px(10.)).text_color(rgb(0xe3a72f)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_favorite_kind(&p_rm, is_dir, cx);
+                                        })),
+                                ),
+                        );
+                    }
+                }
+            }
             for (idx, row) in flat_nodes.iter().enumerate() {
                 let active = row.path == current_norm;
                 let p_toggle = row.path.clone();
@@ -4287,7 +4458,6 @@ impl Render for SessionPane {
                             .h_full()
                             .flex_shrink_0()
                             .bg(p.sidebar_bg)
-                            .child(fav_section)
                             .child(tree_header)
                             .child(tree),
                     )
@@ -4919,7 +5089,8 @@ fn open_window_inner(preselect: Option<(Server, Option<String>)>, cx: &mut App) 
 #[cfg(test)]
 mod tests {
     use super::{
-        canonical_dir_str, col_at_x, fav_add_in_map, fav_label_for_path, fav_toggle_in_map, flatten_tree_nodes, history_nav, parent_remote, parse_ls_long_iso, parse_metrics,
+        canonical_dir_str, col_at_x, fav_add_in_map, fav_cd_plan, fav_clean_path, fav_kinds_script, fav_label_for_path,
+        fav_toggle_in_map, flatten_tree_nodes, history_nav, parent_remote, parse_fav_dir_flags, parse_ls_long_iso, parse_metrics,
         paste_command_text, remove_from_list, selection_text, take_cwd_markers, tree_ancestors, wrap_cwd_script, Server,
     };
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -5171,6 +5342,49 @@ mod tests {
         let map = parse_ls_long_iso(out);
         assert!(map.get("latest").is_some(), "symlink name must not include '-> target'");
         assert_eq!(map.get("latest").unwrap().0, "lrwxrwxrwx");
+    }
+
+    #[test]
+    fn ssh_fav_clean_path_handles_root_trailing_and_home() {
+        assert_eq!(fav_clean_path("/", "/root"), "/");
+        assert_eq!(fav_clean_path("/opt/redger/", "/root"), "/opt/redger");
+        assert_eq!(fav_clean_path("~/logs/", "/root"), "/root/logs");
+        assert_eq!(fav_clean_path("/etc//nginx///", "/root"), "/etc/nginx");
+    }
+
+    #[test]
+    fn ssh_fav_cd_plan_dir_cd_directly_and_file_cds_parent() {
+        let (cmd, sel) = fav_cd_plan("/opt/redger", true, "/root");
+        assert_eq!(cmd, "cd '/opt/redger'");
+        assert_eq!(sel, None);
+
+        let (cmd, sel) = fav_cd_plan("/etc/nginx/nginx.conf", false, "/opt");
+        assert_eq!(cmd, "cd '/etc/nginx'");
+        assert_eq!(sel.as_deref(), Some("nginx.conf"));
+
+        let (cmd, sel) = fav_cd_plan("/nginx.conf", false, "/opt");
+        assert_eq!(cmd, "cd '/'");
+        assert_eq!(sel.as_deref(), Some("nginx.conf"));
+
+        let (cmd, sel) = fav_cd_plan("/opt/my apps/it's.txt", false, "/");
+        assert_eq!(cmd, "cd '/opt/my apps'");
+        assert_eq!(sel.as_deref(), Some("it's.txt"));
+        assert_eq!(super::shell_quote("it's"), "'it'\\''s'");
+        let (cmd, sel) = fav_cd_plan("/opt/it's/app.sh", false, "/");
+        assert_eq!(cmd, "cd '/opt/it'\\''s'");
+        assert_eq!(sel.as_deref(), Some("app.sh"));
+    }
+
+    #[test]
+    fn ssh_fav_kinds_script_and_flags_align() {
+        let paths = vec!["/opt/redger".to_string(), "/etc/nginx/nginx.conf".to_string(), "/it's dir".to_string()];
+        let script = fav_kinds_script(&paths);
+        assert_eq!(script.lines().count(), 3);
+        assert!(script.contains("[ -d '/it'\\''s dir' ]"));
+        let flags = parse_fav_dir_flags("1\n0\n1\n", 3);
+        assert_eq!(flags, vec![Some(true), Some(false), Some(true)]);
+        let padded = parse_fav_dir_flags("0\n", 2);
+        assert_eq!(padded, vec![Some(false), None]);
     }
 }
 

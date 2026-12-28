@@ -44,6 +44,8 @@ pub mod bench;
 mod bench_view;
 // (二次开发: SSH 服务器, FinalShell 风格的会话管理 + 运维命令)
 mod ssh_servers;
+mod fav_places;
+mod todo;
 pub(crate) mod ssh_adv;
 #[cfg(windows)]
 mod fast_start;
