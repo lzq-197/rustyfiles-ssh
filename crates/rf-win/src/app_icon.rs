@@ -41,8 +41,13 @@ fn wanted_location(wanted: Option<&str>) -> (String, i32) {
 /// Writes the icon `wanted` into each of rustyfiles' shortcuts in `links` that does not have it yet; returns how many were changed.
 /// Errors on one shortcut (a read-only file, a pin that is gone) do not stop the others. The shell is not told ([`apply`] tells it).
 pub fn apply_to(links: &[PathBuf], wanted: Option<&str>) -> usize {
+    apply_to_changed(links, wanted).len()
+}
+
+/// Same as [`apply_to`], but returns the shortcuts that were actually written so the caller can notify the shell per path.
+fn apply_to_changed(links: &[PathBuf], wanted: Option<&str>) -> Vec<PathBuf> {
     let (icon, index) = wanted_location(wanted);
-    let mut changed = 0;
+    let mut changed = Vec::new();
     for link in links.iter().filter(|l| l.is_file()) {
         let Ok(mut d) = shortcut::details(link) else { continue };
         if !points_at_us(&d.target) || (d.icon.eq_ignore_ascii_case(&icon) && d.icon_index == index) {
@@ -51,7 +56,7 @@ pub fn apply_to(links: &[PathBuf], wanted: Option<&str>) -> usize {
         d.icon = icon.clone();
         d.icon_index = index;
         match shortcut::save(link, &d) {
-            Ok(()) => changed += 1,
+            Ok(()) => changed.push(link.clone()),
             Err(e) => log::warn!("app icon: {}: {e:#}", link.display()),
         }
     }
@@ -61,15 +66,22 @@ pub fn apply_to(links: &[PathBuf], wanted: Option<&str>) -> usize {
 /// [`apply_to`] the usual places ([`candidates`]) and our entry under "Open with" (issue 5789), and the shell is told when anything
 /// changed (it keeps icons in its cache). Returns how many shortcuts were changed.
 pub fn apply(wanted: Option<&str>) -> usize {
-    let changed = apply_to(&candidates(), wanted);
+    let changed_links = apply_to_changed(&candidates(), wanted);
     let entry = crate::default_fm::set_app_icon(wanted, crate::default_fm::CLASSES);
-    if changed > 0 || entry {
+    if !changed_links.is_empty() || entry {
         unsafe {
-            use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify};
+            // Per-shortcut update first: a bare SHCNE_ASSOCCHANGED leaves the taskbar button on the cached
+            // shortcut icon until Explorer's icon cache decides to expire it.
+            for link in &changed_links {
+                let wide: Vec<u16> = link.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(wide.as_ptr() as *const _), None);
+            }
             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
         }
     }
-    changed
+    changed_links.len()
 }
 
 /// The icon file `wanted` names as a window icon of `size` pixels: an `.ico` is loaded from its file, an `.exe` or `.dll` gives its
@@ -175,10 +187,11 @@ mod tests {
         shortcut::create(&theirs, &other).unwrap();
         let icon = dir.join("mine.ico").to_string_lossy().into_owned();
         let links = [ours.clone(), theirs.clone(), dir.join("gone.lnk")];
-        assert_eq!(apply_to(&links, Some(&icon)), 1, "only the shortcut to rustyfiles.exe");
+        let changed = apply_to_changed(&links, Some(&icon));
+        assert_eq!(changed, vec![ours.clone()], "only the shortcut to rustyfiles.exe, and returns the exact path");
+        assert_eq!(apply_to(&links, Some(&icon)), 0, "nothing to do the second time");
         assert_eq!(shortcut::details(&ours).unwrap().icon, icon);
         assert_eq!(shortcut::details(&theirs).unwrap().icon, "");
-        assert_eq!(apply_to(&links, Some(&icon)), 0, "nothing to do the second time");
         assert_eq!(apply_to(&links, None), 1);
         assert_eq!(shortcut::details(&ours).unwrap().icon, "", "the default: the program's own icon");
         std::fs::remove_dir_all(&dir).unwrap();

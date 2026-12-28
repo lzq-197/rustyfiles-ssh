@@ -4904,7 +4904,11 @@ fn open_window_inner(preselect: Option<(Server, Option<String>)>, cx: &mut App) 
         OPENING.store(false, std::sync::atomic::Ordering::Release);
         match result {
             Ok(h) => {
-                let _ = cx.update(|cx| cx.set_global(OpenWindow(Some(h))));
+                let _ = cx.update(|cx| {
+                    // Apply a chosen app icon to this window too (previously only main windows triggered it).
+                    crate::app_icon::on_window_opened(cx);
+                    cx.set_global(OpenWindow(Some(h)));
+                });
             }
             Err(e) => log::warn!("ssh window: {e:#}"),
         }
