@@ -58,12 +58,15 @@ pub const WIDTH: f32 = notif_model::WIDTH;
 const ICON: f32 = 22.0;
 /// Maximum number of notification app icons kept across hides so the GPU sprite atlas stays bounded.
 const MAX_ICONS: usize = 64;
+/// The x on a notification and the x on a program's heading, logical px: one size, so the two read as the same button, and its glyph
+/// (half of it) is the 14 px of the panels' small icons. At 24 and 22 the glyph was 12 and 11 px, small to see and to hit.
+const X_SIZE: f32 = 28.0;
 /// How often the ages ("5 dk") are written again while the panel is open (they change at most once a minute).
 const AGE_EVERY: Duration = Duration::from_secs(20);
 
-/// Cache key for a notification app icon at a given physical pixel size.
-fn icon_key(app_id: &str, px_size: u32) -> String {
-    format!("n:{app_id}@{px_size}")
+/// Cache key for a notification app icon at a given physical pixel size, in the dark theme or the light one.
+fn icon_key(app_id: &str, px_size: u32, dark: bool) -> String {
+    format!("n:{app_id}@{px_size}@{dark}")
 }
 
 pub struct NotifView {
@@ -230,7 +233,7 @@ impl NotifView {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(super::panel::NOTIFICATIONS, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -246,13 +249,13 @@ impl NotifView {
 
     /// Hidden: the glass comes off, the reader ends and the user's texts are dropped. The count was told to the dot at each reading.
     pub fn on_hidden(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (ICON * scale.max(1.0)).ceil() as u32;
         let keep: HashSet<String> = self
             .groups
             .iter()
             .filter(|g| !g.app_id.is_empty())
-            .map(|g| icon_key(&g.app_id, px_size))
+            .map(|g| icon_key(&g.app_id, px_size, dark))
             .collect();
         self.shown = false;
         self.anim = None;
@@ -347,17 +350,24 @@ impl NotifView {
             return;
         }
         let app = AppEntry { name: t.app.clone(), id: t.app_id.clone() };
+        let remove_after = self.can_remove();
         self.closing = true;
         cx.background_executor()
             .spawn(async move {
-                // A program that is running comes to the front instead of being started again: started again, Chrome opened a new
-                // tab for every notification clicked (Discord, 2026-12-14). The notification's own action (the page it is about) is
-                // the program's to run, and Windows offers no way to run it from another program's list.
-                let groups = rf_win::dock::identity::running_groups();
-                if let Some(hwnd) = window_of(&groups, &app.id) {
-                    rf_win::dock::launch::activate(hwnd);
-                } else if let Err(e) = startapps::launch(&app) {
-                    log::debug!("notifications: a program could not be started: {e:#}");
+                // Run the notification's own activation (protocol URI, CustomActivator, or packaged launch args) before removing
+                // it from Windows' database so its XML payload is still readable (issues 6479, 6481). When it has no launch
+                // action of its own, fall back to focusing a running window or starting the app (so Chrome does not open an
+                // extra blank tab for notifications without an activator).
+                if !rf_win::toasts::activate::activate_toast(id, &app.id) {
+                    let groups = rf_win::dock::identity::running_groups();
+                    if let Some(hwnd) = window_of(&groups, &app.id) {
+                        rf_win::dock::launch::activate(hwnd);
+                    } else if let Err(e) = startapps::launch(&app) {
+                        log::debug!("notifications: a program could not be started: {e:#}");
+                    }
+                }
+                if remove_after {
+                    rf_win::toasts::listener::remove_one(id);
                 }
             })
             .detach();
@@ -495,9 +505,9 @@ impl NotifView {
 
     /// A program's picture at `logical` px, a first-letter box until it has arrived.
     fn picture(&mut self, app_id: &str, name: &str, look: &Look, cx: &mut Context<Self>) -> AnyElement {
-        let scale = cx.try_global::<Env>().map_or(1.0, |e| e.scale);
+        let (scale, dark) = cx.try_global::<Env>().map_or((1.0, true), |e| (e.scale, e.dark));
         let px_size = (ICON * scale.max(1.0)).ceil() as u32;
-        let key = icon_key(app_id, px_size);
+        let key = icon_key(app_id, px_size, dark);
         if !app_id.is_empty() {
             if let Some(img) = self.icons.get(&key) {
                 return gpui::img(img).size(px(ICON)).into_any_element();
@@ -547,7 +557,7 @@ impl NotifView {
         let secondary = look.pal.text_secondary().hsla();
         // (a notification Windows gave no time has no age; it is not "1 January 1970")
         let when = toasts::age_of(t.created, now, today, || toasts::local_day(t.created)).map(|age| notif_model::time_text(age, &self.date_text(t.created), words)).unwrap_or_default();
-        let x = panel_parts::round_button(("notif-x", id as usize), L::X, 24.0, look, None, Some(t!("Bu bildirimi kaldır")), true)
+        let x = panel_parts::round_button(("notif-x", id as usize), L::X, X_SIZE, look, None, Some(t!("Bu bildirimi kaldır")), true)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 // (the click is the x's: the row under it must not start the program)
@@ -609,7 +619,7 @@ impl NotifView {
             let group_ids: Vec<u32> = g.items.iter().map(|&i| snap.toasts[i].id).collect();
             // (a program's heading goes with the last of its notifications)
             let heading = visible_items.iter().map(|&i| self.leave_state(snap.toasts[i].id, at).0).fold(0.0f32, f32::max);
-            let group_x = panel_parts::round_button(("notif-group-x", gi), L::X, 22.0, look, None, Some(t!("Bu uygulamanın bildirimlerini temizle")), true)
+            let group_x = panel_parts::round_button(("notif-group-x", gi), L::X, X_SIZE, look, None, Some(t!("Bu uygulamanın bildirimlerini temizle")), true)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
@@ -749,7 +759,7 @@ impl Render for NotifView {
         let look = Look::of(pal);
         let words = Words::current();
         // The island's glass is growing into this panel (`grow_host.rs`): the motion decides what is seen, the 120 ms easing stays out of it.
-        let grown = super::grow_host::view_frame(super::panel::NOTIFICATIONS, cx);
+        let grown = super::grow_host::view_frame(super::panel::NOTIFICATIONS, window, cx);
         let fill = glass_watch::dock_panel_fill(look.dark, grown.map_or_else(|| self.popup.as_ref().is_none_or(|g| g.fallback()), |g| g.plain));
         let frame = match (self.anim, grown) {
             (_, Some(_)) | (None, None) => geo::Frame { opacity: 1.0, drop_px: 0.0, done: true },
@@ -785,10 +795,12 @@ impl Render for NotifView {
         self.snapshot = snap;
 
         let body = v_flex().size_full().p(px(notif_model::PAD)).gap(px(notif_model::GAP)).opacity(frame.opacity).mt(px(frame.drop_px)).child(header).child(content);
+        let font = super::host::dock_font(cx);
         div()
             .id("notifications-panel")
             .relative()
             .size_full()
+            .when_some(font, |d, f| d.font_family(f))
             .when(grown.is_none(), |d| d.bg(fill))
             .children(grown.map(|g| super::grow_view::wash(&g, fill)))
             .children(grown.and_then(|g| super::grow_view::hairline(&g, look.pal)))

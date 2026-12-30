@@ -34,7 +34,12 @@ fn raw_icon_in(src: &IconSource, px: u32, first: bool) -> anyhow::Result<Bgra> {
     anyhow::ensure!((1..=1024).contains(&px), "icon size {px} out of range");
     let shell = |p: &Path| on_shell_thread(p.to_path_buf(), request_size(px), first);
     let got = match src {
-        IconSource::File(p) => shell(p)?,
+        // (an Inno Setup installer runs its wizard from a `.tmp` file. The shell goes by the ending and gives the blank document, not an
+        // error, so the window's icon after it in the chain was never asked for either: issue 5207)
+        IconSource::File(p) => match super::iconload::tmp_program_icon(p, px) {
+            Some(b) => b,
+            None => shell(p)?,
+        },
         IconSource::Shell(name) => shell(Path::new(name))?,
         IconSource::Packaged(id) => shell(Path::new(&crate::apps::parsing_of(id)))?,
         // (an icon file on another computer is not opened, by this call or by the shell after it)
@@ -307,7 +312,7 @@ pub(crate) fn hicon_to_bgra(icon: windows::Win32::UI::WindowsAndMessaging::HICON
         }
         let (w, h) = (bm.bmWidth as u32, bm.bmHeight as u32);
         let read = |bmp: windows::Win32::Graphics::Gdi::HBITMAP| -> Option<Vec<u8>> {
-            let mut data = vec![0u8; (w * h * 4) as usize];
+            let mut data = vec![0u8; crate::thumbs::bgra_bytes(w, h)?];
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,

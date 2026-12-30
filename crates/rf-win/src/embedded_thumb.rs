@@ -115,16 +115,21 @@ fn read_best_preview(path: &Path, size: u32) -> Option<(Vec<u8>, u8, bool)> {
 fn thumbnail_windows(path: &Path, size: u32) -> Option<Bgra> {
     let size = size.max(16);
     let (jpeg, orientation, raw) = read_best_preview(path, size)?;
+    let dng = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dng"));
     // (a broken preview must not take the worker down: a decoder's panic is an answer of "none" here)
     std::panic::catch_unwind(move || {
         use image::ImageDecoder;
-        let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
-        // Keep ImageReader::decode's allocation limit when reading the profile separately.
-        let mut limits = image::Limits::default();
-        limits.reserve(decoder.total_bytes()).ok()?;
-        decoder.set_limits(limits).ok()?;
-        let profile = decoder.icc_profile().ok().flatten();
-        let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
+        let (mut img, profile) = if dng && let Some(rgba) = dng_jpeg(&jpeg) {
+            (image::DynamicImage::ImageRgba8(rgba), None)
+        } else {
+            let mut decoder = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
+            // Keep ImageReader::decode's allocation limit when reading the profile separately.
+            let mut limits = image::Limits::default();
+            limits.reserve(decoder.total_bytes()).ok()?;
+            decoder.set_limits(limits).ok()?;
+            let profile = decoder.icc_profile().ok().flatten();
+            (image::DynamicImage::from_decoder(decoder).ok()?, profile)
+        };
         if let Some(o) = image::metadata::Orientation::from_exif(orientation) {
             img.apply_orientation(o);
         }
@@ -149,6 +154,49 @@ fn thumbnail_windows(path: &Path, size: u32) -> Option<Bgra> {
     })
     .ok()
     .flatten()
+}
+
+// Small DNG screen JPEGs show colour differences at edges
+// before we even resize (#2171). Use the Windows JPEG decoder at native size.
+// Keep tagged pictures on the existing profile and EXIF paths.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn dng_jpeg(bytes: &[u8]) -> Option<image::RgbaImage> {
+    use image::ImageDecoder;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, CLSID_WICJpegDecoder, GUID_WICPixelFormat32bppRGBA, IWICBitmapDecoder, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+
+    if bytes.len() > 4 << 20 || !bytes.starts_with(b"\xff\xd8\xff\xe0\0\x10JFIF\0") {
+        return None;
+    }
+    let mut header = image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = header.dimensions();
+    if w.max(h) > 2048 || header.color_type() != image::ColorType::Rgb8
+        || header.icc_profile().ok()?.is_some() || header.exif_metadata().ok()?.is_some()
+    {
+        return None;
+    }
+    crate::shell::ensure_com();
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = factory.CreateStream().ok()?;
+        stream.InitializeFromMemory(bytes).ok()?;
+        let decoder: IWICBitmapDecoder = CoCreateInstance(&CLSID_WICJpegDecoder, None, CLSCTX_INPROC_SERVER).ok()?;
+        decoder.Initialize(&stream, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height).ok()?;
+        if (width, height) != (w, h) {
+            return None;
+        }
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter.Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let mut image = image::RgbaImage::new(w, h);
+        converter.CopyPixels(std::ptr::null(), w * 4, image.as_mut()).ok()?;
+        Some(image)
+    }
 }
 
 /// What a file's head names: where its JPEG previews are (offset in the file, length) and the picture's orientation (1 to 8).
@@ -228,6 +276,25 @@ fn previews(head: &[u8]) -> Option<Previews> {
 const CR3_CANON_UUID: [u8; 16] = [0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48];
 /// The box of a CR3 that holds its PRVW preview.
 const CR3_PREVIEW_UUID: [u8; 16] = [0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16];
+
+// The camera is in CMT1 and the lens and exposure are in CMT2. Only return
+// complete directories inside Canon's metadata box, never the preview JPEG's EXIF.
+pub(crate) fn cr3_directories(head: &[u8]) -> Option<(&[u8], &[u8])> {
+    if head.get(4..12)? != b"ftypcrx " { return None; }
+    let moov = iso_boxes(head, 0, head.len()).into_iter().find(|b| &b.kind == b"moov")?;
+    let end = moov.end.min(head.len() as u64) as usize;
+    let canon = iso_boxes(head, moov.body, end).into_iter().find(|b| {
+        &b.kind == b"uuid" && b.end >= (b.body + 16) as u64
+            && head.get(b.body..b.body + 16) == Some(&CR3_CANON_UUID[..])
+    })?;
+    let end = canon.end.min(end as u64) as usize;
+    let boxes = iso_boxes(head, canon.body + 16, end);
+    let directory = |kind: &[u8; 4]| {
+        let b = boxes.iter().find(|b| &b.kind == kind && b.end <= end as u64)?;
+        head.get(b.body..b.end as usize)
+    };
+    Some((directory(b"CMT1")?, directory(b"CMT2")?))
+}
 
 // A Canon CR3 is not a TIFF but an ISO media file (the boxes of an MP4), so the TIFF reading above never matched it and every CR3
 // was left to the shell. Its 1620 x 1080 JPEG preview is in a `uuid` box of its own between `moov` and the picture data, and the
@@ -529,6 +596,25 @@ mod tests {
         p
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn dng_jpeg_keeps_channels_and_leaves_metadata_to_the_regular_reader() {
+        let jpeg = halves_jpeg(64, 32);
+        let img = dng_jpeg(&jpeg).unwrap();
+        assert_eq!(img.dimensions(), (64, 32));
+        assert!(img.get_pixel(5, 5)[0] > 200 && img.get_pixel(58, 5)[1] > 200);
+        assert!(dng_jpeg(&jpeg[..12]).is_none());
+        assert!(dng_jpeg(&halves_jpeg(2049, 8)).is_none());
+        let mut exif = b"Exif\0\0".to_vec();
+        exif.extend(tiff_naming(6, 0, 0));
+        let mut tagged = jpeg[..20].to_vec();
+        tagged.extend([0xff, 0xe1]);
+        tagged.extend(((exif.len() + 2) as u16).to_be_bytes());
+        tagged.extend(exif);
+        tagged.extend(&jpeg[20..]);
+        assert!(dng_jpeg(&tagged).is_none());
+    }
+
     #[test]
     fn only_a_single_jpeg_strip_in_the_first_cr2_directory_is_a_preview() {
         let jpeg = halves_jpeg(800, 600);
@@ -559,6 +645,18 @@ mod tests {
         b.extend_from_slice(kind);
         b.extend_from_slice(contents);
         b
+    }
+
+    #[test]
+    fn canon_directories_must_fit_inside_the_metadata_box() {
+        let mut canon = [&CR3_CANON_UUID[..], &iso_box(b"CMT1", b"body"), &iso_box(b"CMT2", b"lens")].concat();
+        let file = |bytes: &[u8]| [iso_box(b"ftyp", b"crx "), iso_box(b"moov", &iso_box(b"uuid", bytes))].concat();
+        assert_eq!(cr3_directories(&file(&canon)), Some((&b"body"[..], &b"lens"[..])));
+        canon.pop();
+        assert!(cr3_directories(&file(&canon)).is_none());
+        canon.push(b's');
+        canon[0] ^= 1;
+        assert!(cr3_directories(&file(&canon)).is_none());
     }
 
     /// A CR3 laid out as an EOS R5 writes it: `ftyp`, `moov` with Canon's box and its CMT1 directory (orientation 6), the PRVW box
