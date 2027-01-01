@@ -4799,7 +4799,7 @@ impl Render for SshWindow {
                     );
                 }
                 for (i, s) in saved_servers.iter().enumerate() {
-                    let srv = s.clone();
+                    let srv_open = s.clone();
                     let srv_edit = s.clone();
                     let srv_del = s.clone();
                     cards = cards.child(
@@ -4812,6 +4812,14 @@ impl Render for SshWindow {
                             .bg(p.card_bg)
                             .border_1()
                             .border_color(p.border)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                if ev.click_count() >= 2 {
+                                    cx.stop_propagation();
+                                    this.connect_in_tab(srv_open.clone(), None, window, cx);
+                                }
+                            }))
                             .child(Icon::new(L::Server).size(px(20.)).text_color(p.accent))
                             .child(
                                 v_flex()
@@ -4834,13 +4842,6 @@ impl Render for SshWindow {
                                     .on_click(cx.listener(move |_, _, window, cx| {
                                         cx.stop_propagation();
                                         ask_delete_saved_flow(srv_del.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                tool_btn(format!("welcome-connect-{i}"), "连接", true, &p)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.connect_in_tab(srv.clone(), None, window, cx);
                                     })),
                             ),
                     );
