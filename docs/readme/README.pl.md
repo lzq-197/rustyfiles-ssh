@@ -469,7 +469,7 @@ jeśli coś pójdzie nie tak, a odinstalowanie przywraca wszystko do poprzednieg
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, przycisk w centrum sterowania lub `rustyfiles --snip`; z jego
   powiadomienia można skopiować tekst z obrazu, odczytany przez własne OCR systemu Windows.
 - **HyperMouse** (domyślnie wyłączone): ruch wskaźnika jest rozmywany, a wskaźnik rośnie,
-  gdy potrząśniesz myszą.
+  gdy potrząśniesz myszą. Rozmycie ruchu zainspirował pomysł [zoxa](https://github.com/Tcpzox).
 - **Jasność dla każdego monitora.** Windows ma suwak tylko dla własnego ekranu laptopa; centrum
   sterowania Docka ma osobny dla każdego monitora. Monitory zewnętrzne są ustawiane przez DDC/CI, które niemal każdy
   monitor z ostatnich piętnastu lat obsługuje przez DisplayPort, HDMI i DVI. Jeśli monitor nie ma

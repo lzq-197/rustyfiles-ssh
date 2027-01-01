@@ -1821,6 +1821,8 @@ pub struct Settings {
     pub icon_theme: IconThemePref,
     /// Folder name of a freedesktop pack under `%APPDATA%\rustyfiles\icon-themes` (empty = none).
     pub icon_theme_pack: String,
+    /// HyperGlass icons: the folders on rustyfiles' own desktop are drawn as glass over the wallpaper.
+    pub hyperglass_icons: bool,
     /// The icons of the interface itself: buttons, menus, Settings.
     pub interface_icons: InterfaceIcons,
     pub animations: AnimPref,
@@ -2235,7 +2237,7 @@ pub struct Settings {
     /// With two files selected (or one in each pane of a split tab) the preview pane offers to show their diff (issue 1915). Off:
     /// the bar would come up for any two files, most of which are not two versions of one file.
     pub preview_compare: bool,
-    /// While browsing JPEGs in the preview pane, prepare the adjacent photo in the browsing direction (PR 6369).
+    /// While browsing JPEGs and PNGs in the preview pane, prepare the adjacent picture in the browsing direction (PR 6369).
     pub preview_prefetch_jpeg: bool,
     /// The preview pane draws PDF files itself, with the pages of DirectLook, instead of through the preview handler of the installed
     /// PDF program (issue 5047: Adobe's takes a while for every file). Off: that handler may have a search and a toolbar of its own.
@@ -2366,6 +2368,9 @@ pub struct Settings {
     pub sidebar_tree: bool,
     /// The tree opens the branch to the open folder, marks it and scrolls it into view after every navigation.
     pub sidebar_tree_follow: bool,
+    /// Following the open folder also closes the branches that do not lead to it, in the tab in front (issue 6866). Off by default:
+    /// others keep several branches open on purpose.
+    pub sidebar_tree_close_others: bool,
     /// Following a pinned folder reveals it under Folders instead of selecting the shortcut (issue 7670).
     pub sidebar_tree_follow_pins: bool,
     /// The pinned folders always show, without their heading, and each has an arrow that opens its subfolders in place. Off by default.
@@ -2698,6 +2703,14 @@ pub struct Settings {
     /// The download and upload speed beside the Dock's network symbol, read once a second while the Dock is on screen (off). Asked for
     /// in issue 3720.
     pub dock_network_speed: bool,
+    /// The right island becomes one bar with the level while the wheel turns the system's volume on the Dock (on). Off: the level is in
+    /// the volume symbol's tip, and HyperIsland shows it.
+    pub dock_volume_bar: bool,
+    /// The wheel over the Dock's network symbol turns the brightness of every display that answers (off).
+    pub dock_network_brightness: bool,
+    /// The wheel over the Dock's clock goes through rustyfiles' clipboard history on the right island, and an entry rested on is copied
+    /// again (off).
+    pub dock_clock_clips: bool,
     /// The app's name under each icon of the middle island (off). Issue 137: "would really like to see app names under the icon".
     pub dock_labels: bool,
     /// One colour for the Dock's text, `#RRGGBB` (empty: the look's own, light on dark glass and dark on light glass). A user wanted
@@ -3351,6 +3364,7 @@ impl Default for Settings {
             icon_theme: IconThemePref::Windows,
             interface_icons: InterfaceIcons::Lucide,
             icon_theme_pack: String::new(),
+            hyperglass_icons: false,
             animations: AnimPref::System,
             selection_fade_ms: default_selection_fade_ms(),
             folder_animations: FolderAnimPref::Off,
@@ -3575,6 +3589,7 @@ impl Default for Settings {
             sidebar_network_drives_apart: false,
             sidebar_tree: false,
             sidebar_tree_follow: true,
+            sidebar_tree_close_others: false,
             sidebar_tree_follow_pins: false,
             sidebar_pins_tree: false,
             address_commands: true,
@@ -3697,6 +3712,9 @@ impl Default for Settings {
             dock_battery_level: false,
             dock_battery_block: false,
             dock_network_speed: false,
+            dock_volume_bar: true,
+            dock_network_brightness: false,
+            dock_clock_clips: false,
             dock_labels: false,
             dock_text_color: String::new(),
             dock_windows_font: false,
@@ -4186,6 +4204,20 @@ pub enum FileRead {
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 232.;
 pub const DEFAULT_EXPLORER_SIDEBAR_WIDTH: f32 = 366.;
 
+/// `Settings::default()` as a table, made once: the defaults do not change while the program runs, and serialising all 654 fields
+/// again on every load (and on the save that has no baseline yet) was work done before the first window for a table that is always
+/// the same. Callers clone it and extend the clone with the file's values. `None` only where serialising the defaults fails, which
+/// is the same answer every time, so the failure is remembered too.
+fn default_table() -> &'static Option<toml::Table> {
+    static DEFAULTS: OnceLock<Option<toml::Table>> = OnceLock::new();
+    DEFAULTS.get_or_init(|| toml::Table::try_from(Settings::default()).ok())
+}
+
+/// A copy of [`default_table`] to extend or hand over, empty where serialising the defaults fails (what the callers did before).
+fn default_table_clone() -> toml::Table {
+    default_table().clone().unwrap_or_default()
+}
+
 impl Settings {
     /// What a hovered Dock icon does: `dock_magnify`, but in Performance mode a plate where it would grow. That mode turns the Dock's
     /// animations off, so the icons would jump between sizes, and its Settings text promises a Dock that does not move.
@@ -4279,13 +4311,14 @@ impl Settings {
 
     /// The settings file read and brought up to date, without the process-wide side effects (rf-app's `SettingsExt::load` adds them).
     pub fn load_raw() -> Self {
-        let mut s = match Self::read_file(true) {
-            FileRead::Read(s) => *s,
-            FileRead::Missing | FileRead::Bad => Settings::default(),
+        let (mut s, from_file) = match Self::read_file(true) {
+            FileRead::Read(s) => (*s, true),
+            FileRead::Missing | FileRead::Bad => (Settings::default(), false),
         };
         // what the file held, as a save would write it: the base of every later save's "what did THIS process change" (merge.rs).
-        // Taken before the migration, so a migrated value counts as this process's change and is written.
-        *BASELINE.lock() = toml::Table::try_from(&s).ok();
+        // Taken before the migration, so a migrated value counts as this process's change and is written. With no file read the
+        // settings are the defaults, so their table is the one made once (`default_table`), byte for byte what serialising them gave.
+        *BASELINE.lock() = if from_file { toml::Table::try_from(&s).ok() } else { default_table().clone() };
         s.migrate();
         s
     }
@@ -4318,13 +4351,19 @@ impl Settings {
     }
 
     pub fn load_followed_with(want_file: bool) -> Option<(Self, toml::Table)> {
-        let mut s = match Self::read_file(false) {
-            FileRead::Read(s) => *s,
-            FileRead::Missing => Settings::default(),
+        let (mut s, from_file) = match Self::read_file(false) {
+            FileRead::Read(s) => (*s, true),
+            FileRead::Missing => (Settings::default(), false),
             FileRead::Bad => return None,
         };
-        // (a caller that drops the table, `load_readonly`, does not pay for building it)
-        let file = if want_file { toml::Table::try_from(&s).unwrap_or_default() } else { toml::Table::new() };
+        // (a caller that drops the table, `load_readonly`, does not pay for building it; with no file the table is the defaults')
+        let file = if !want_file {
+            toml::Table::new()
+        } else if from_file {
+            toml::Table::try_from(&s).unwrap_or_default()
+        } else {
+            default_table_clone()
+        };
         s.migrate();
         Some((s, file))
     }
@@ -4346,6 +4385,7 @@ impl Settings {
 
     /// Brings settings written by older versions up to date.
     pub fn migrate(&mut self) {
+        keep_recent(&mut self.settings_recent, |a, b| a.0 == b.0 && a.1 == b.1);
         // older files: "restore_session = false" means "start with a new tab"
         if !self.restore_session && self.startup == StartupPref::Continue {
             self.startup = StartupPref::NewTab;
@@ -4450,27 +4490,31 @@ impl Settings {
     /// mistyped enum) falls back to its default instead of resetting every setting. Only a
     /// TOML syntax error fails.
     pub fn parse_lenient(text: &str) -> Result<Settings, toml::de::Error> {
-        let table: toml::Table = toml::from_str(text)?;
+        // (the channel's older name, which the settings are not filled up under: beside the default of the new name it was one field
+        // twice, and the user's choice was dropped as an invalid value, issue 8615)
+        let read = || -> Result<toml::Table, toml::de::Error> {
+            let mut table: toml::Table = toml::from_str(text)?;
+            if let Some(channel) = table.remove("update_channel") {
+                table.entry("beta_updates").or_insert(channel);
+            }
+            Ok(table)
+        };
+        let table = read()?;
         // (before the loop takes the table apart) a file from before the one switch that has the dock on: which parts does it not name?
         let unnamed: Vec<String> = if matches!(table.get("dock_enabled"), Some(toml::Value::Boolean(true))) && !table.contains_key("dock_one_switch") {
             crate::dock_parts::Part::ALL.iter().map(|p| p.field()).filter(|f| !table.contains_key(*f)).map(str::to_string).collect()
         } else {
             Vec::new()
         };
-        let mut base = toml::Table::try_from(Settings::default()).unwrap_or_default();
-        // A file that is valid as a whole (nearly every file) needs ONE deserialization. The key-by-key loop below costs a full
-        // deserialization and two table clones per key (about 170 keys in a real file, twice before the first paint), and is only
-        // needed to find which key is the bad one.
-        {
-            let mut whole = base.clone();
-            for (k, v) in &table {
-                whole.insert(k.clone(), v.clone());
-            }
-            if let Ok(mut s) = Settings::deserialize(toml::Value::Table(whole)) {
-                s.parts_unnamed_in_old_file = unnamed;
-                return Ok(s);
-            }
+        // Almost every file reads in one go. Only a bad value needs a second copy of the defaults and the file.
+        let mut whole = default_table_clone();
+        whole.extend(table);
+        if let Ok(mut s) = Settings::deserialize(toml::Value::Table(whole)) {
+            s.parts_unnamed_in_old_file = unnamed;
+            return Ok(s);
         }
+        let table = read()?;
+        let mut base = default_table_clone();
         // Only a value that already failed is taken apart: a table that cannot be read as a whole is tried field by field against
         // the defaults already in `base`, so one bad nested value does not take its valid neighbours down with it. Anything that
         // is not a table (an array included) stays whole: it is kept as written or falls back as written, never padded or cut.
@@ -4636,12 +4680,24 @@ impl Settings {
         });
     }
 
+    fn save_table(&self) -> Result<toml::Table, toml::ser::Error> {
+        let mut mine = toml::Table::try_from(self)?;
+        // A caller may have added records since the file was read. Keep the same list on disk as on the next load.
+        if let Some(toml::Value::Array(rows)) = mine.get_mut("settings_recent") {
+            keep_recent(rows, |a, b| match (a.as_array(), b.as_array()) {
+                (Some(a), Some(b)) if a.len() == 3 && b.len() == 3 => a[..2] == b[..2],
+                _ => false,
+            });
+        }
+        Ok(mine)
+    }
+
     fn save_as(&self, order: u64) {
         // One writer at a time inside this process (saves come from several threads), and never an older one after a newer; other
         // processes are kept apart by the file lock.
         static NEWEST: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
         let Some(p) = path() else { return };
-        let mine = match toml::Table::try_from(self) {
+        let mine = match self.save_table() {
             Ok(t) => t,
             Err(e) => {
                 log::warn!("settings save: {e}");
@@ -4650,8 +4706,24 @@ impl Settings {
         };
         // (the baseline moves to what we hold once the save went through or needed no write; a save that did not happen keeps it, so the
         // next one carries the same changes again)
-        crate::merge::save_in_order(&NEWEST, order, &BASELINE, &p, mine, || toml::Table::try_from(Settings::default()).unwrap_or_default());
+        crate::merge::save_in_order(&NEWEST, order, &BASELINE, &p, mine, || default_table_clone());
     }
+}
+
+// The list is newest first. Keep the first copy of each Undo, even when the same value was recorded at another time.
+// Only the first twenty distinct records matter, so even an oversized file needs no extra storage.
+fn keep_recent<T>(rows: &mut Vec<T>, same: impl Fn(&T, &T) -> bool) {
+    let mut kept = 0;
+    for i in 0..rows.len() {
+        if !rows[..kept].iter().any(|row| same(row, &rows[i])) {
+            rows.swap(kept, i);
+            kept += 1;
+            if kept == 20 {
+                break;
+            }
+        }
+    }
+    rows.truncate(kept);
 }
 
 /// The next place in the order of this process's saves (see [`Settings::save_in_background`]).
@@ -4767,6 +4839,21 @@ mod thumbnail_tests {
 mod history_excluded_tests {
     use super::Settings;
 
+    /// Issue 8615: a file that names the update channel only by its older name lost the choice.
+    #[test]
+    fn the_update_channel_is_read_under_its_older_name_too() {
+        use super::UpdateChannel;
+        let channel = |text: &str| Settings::parse_lenient(text).unwrap().beta_updates;
+        for name in ["beta_updates", "update_channel"] {
+            assert_eq!(channel(&format!("{name} = \"nightly\"")), UpdateChannel::Nightly, "{name}");
+            assert_eq!(channel(&format!("{name} = \"canary\"")), UpdateChannel::Canary, "{name}");
+            // (also when another value of the file cannot be read)
+            assert_eq!(channel(&format!("{name} = \"canary\"\ntheme = 7")), UpdateChannel::Canary, "{name}");
+            assert_eq!(channel(&format!("{name} = \"no such channel\"")), UpdateChannel::Stable, "{name}");
+        }
+        assert_eq!(channel("beta_updates = \"canary\"\nupdate_channel = \"nightly\""), UpdateChannel::Canary, "the newer name counts");
+    }
+
     /// Issue 5722: empty unless the user adds a folder, also for a file from before the setting; a list survives a save.
     #[test]
     fn the_folders_left_out_of_the_history_survive_a_save() {
@@ -4817,6 +4904,16 @@ mod layout_direction_tests {
         assert!(!LayoutDirection::Ltr.is_rtl(Lang::System));
         assert!(LayoutDirection::Rtl.is_rtl(Lang::System));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_the_other_branches_of_the_tree_is_opt_in() {
+    let mut s = Settings::parse_lenient("sidebar_tree = true\nsidebar_tree_follow = true").unwrap();
+    assert!(!s.sidebar_tree_close_others);
+    s.sidebar_tree_close_others = true;
+    let saved = toml::to_string_pretty(&s).unwrap();
+    assert!(Settings::parse_lenient(&saved).unwrap().sidebar_tree_close_others);
 }
 
 #[cfg(test)]
@@ -5028,5 +5125,22 @@ mod menu_classic_style_tests {
         let text = toml::to_string_pretty(&s).unwrap();
         assert!(text.contains("classic_style = true"), "{text}");
         assert!(Settings::parse_lenient(&text).unwrap().menu.classic_style);
+    }
+}
+
+#[cfg(test)]
+mod default_table_tests {
+    use super::{Settings, default_table, default_table_clone};
+
+    /// The table made once is the one serialising the defaults gives, in the same order, and extending a copy of it (what
+    /// `parse_lenient` does with the file's values) leaves the remembered one as it was for the next load.
+    #[test]
+    fn the_remembered_default_table_is_the_serialised_defaults() {
+        let fresh = toml::Table::try_from(Settings::default()).unwrap();
+        assert_eq!(default_table().as_ref(), Some(&fresh));
+        assert_eq!(toml::to_string(default_table().as_ref().unwrap()).unwrap(), toml::to_string(&fresh).unwrap(), "byte for byte");
+        let mut whole = default_table_clone();
+        whole.insert("theme".into(), toml::Value::String("dark".into()));
+        assert_eq!(default_table_clone(), fresh, "the copy took the change, the remembered table did not");
     }
 }

@@ -468,7 +468,7 @@ trở lại nếu có sự cố, và gỡ cài đặt sẽ trả mọi thứ v�
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, nút trong trung tâm điều khiển hoặc `rustyfiles --snip`; thông báo
   của nó có thể sao chép chữ trong ảnh, đọc bằng OCR của chính Windows.
 - **HyperMouse** (mặc định tắt): con trỏ nhòe theo chuyển động, và phóng to
-  khi bạn lắc chuột.
+  khi bạn lắc chuột. Hiệu ứng nhòe chuyển động lấy cảm hứng từ ý tưởng của [zox](https://github.com/Tcpzox).
 - **Độ sáng cho mọi màn hình.** Windows chỉ có thanh trượt cho màn hình liền của laptop; trung tâm điều khiển
   của Dock có một thanh cho mỗi màn hình. Màn hình ngoài được chỉnh qua DDC/CI, thứ mà hầu như mọi
   màn hình máy bàn trong mười lăm năm qua đều hỗ trợ qua DisplayPort, HDMI và DVI. Nếu một màn hình không có

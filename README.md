@@ -475,7 +475,7 @@ back if something goes wrong, and uninstalling puts everything back.
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, the control centre's button or `rustyfiles --snip`; its
   notice can copy the text of the picture, read by Windows' own OCR.
 - **HyperMouse** (off by default): the pointer's motion blurs, and the pointer grows
-  when you shake the mouse.
+  when you shake the mouse. The motion blur was inspired by an idea from [zox](https://github.com/Tcpzox).
 - **Brightness for every monitor.** Windows has a slider only for a laptop's own screen; the Dock's
   control centre has one for each monitor. External monitors are set over DDC/CI, which almost every
   desktop monitor of the last fifteen years speaks over DisplayPort, HDMI and DVI. If a monitor has

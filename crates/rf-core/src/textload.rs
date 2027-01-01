@@ -70,6 +70,13 @@ fn guess(bytes: &[u8], hint: Option<&[u8]>) -> &'static Encoding {
     d.guess(hint, true)
 }
 
+/// Whether the lines of a text end with a CR alone, as on an old Mac and in Excel for Mac's "CSV (Macintosh)": its beginning has CRs
+/// and no LF. (One at the very end of the beginning can be half of a CRLF.) Such a text was shown as one long line (#8587).
+fn ends_lines_with_cr(enc: &'static Encoding, head: &[u8]) -> bool {
+    let before_end = &head[..head.len().saturating_sub(1)];
+    enc != UTF_16LE && enc != UTF_16BE && memchr::memchr(b'\r', before_end).is_some() && memchr::memchr(b'\n', head).is_none()
+}
+
 /// Baytları tanınan kodlamayla çözer.
 pub fn detect_and_decode(bytes: &[u8]) -> (String, &'static str) {
     let head = &bytes[..bytes.len().min(SNIFF)];
@@ -81,7 +88,7 @@ pub fn detect_and_decode(bytes: &[u8]) -> (String, &'static str) {
         enc = guess(bytes, hint);
     }
     let (s, _) = enc.decode_without_bom_handling(&bytes[bom..]);
-    (s.into_owned(), enc.name())
+    (if ends_lines_with_cr(enc, head) { s.replace('\r', "\n") } else { s.into_owned() }, enc.name())
 }
 
 /// Satır satır okunan metin dosyası. Satır başları arka planda dizinlenir; dizinlenmiş her
@@ -98,6 +105,8 @@ pub struct TextFile {
     late: OnceLock<&'static Encoding>,
     /// Everything indexed so far is plain English letters, which are the same in every code page.
     plain: AtomicBool,
+    /// [`ends_lines_with_cr`]
+    cr: bool,
     start: u64,
     len: u64,
     /// Satır başlarının bayt konumları (ilk öğe veri başlangıcı).
@@ -128,6 +137,7 @@ impl TextFile {
             hint,
             late: OnceLock::new(),
             plain: AtomicBool::new(enc == UTF_8 && bom == 0 && head.is_ascii()),
+            cr: ends_lines_with_cr(enc, &head),
             start: bom as u64,
             len,
             starts: RwLock::new(vec![bom as u64]),
@@ -151,13 +161,13 @@ impl TextFile {
     /// Looks at the first letters that are not plain English ones, wherever in the file they come: when they are no UTF-8 the file
     /// is in an old code page (a log in Turkish whose first "ş" stood after many pages showed a � for each of them). The lines
     /// before them read the same in both, so none that was given out already changes.
-    fn look_for_old_letters(&self, chunk: &[u8]) {
+    fn look_for_old_letters(&self, chunk: &[u8], at_end: bool) {
         if !self.plain.load(Ordering::Acquire) || chunk.is_ascii() {
             return;
         }
         self.plain.store(false, Ordering::Release);
-        // (a letter cut by the end of the chunk says nothing: UTF-8 then, as at the beginning of a file)
-        if std::str::from_utf8(chunk).is_err_and(|e| e.error_len().is_some() && chunk[..e.valid_up_to()].is_ascii()) {
+        // A letter cut at a chunk boundary says nothing; at the actual end, earlier bytes were ASCII, as in `old_end`.
+        if std::str::from_utf8(chunk).is_err_and(|e| (e.error_len().is_some() || at_end) && chunk[..e.valid_up_to()].is_ascii()) {
             let _ = self.late.set(guess(chunk, self.hint));
         }
     }
@@ -195,9 +205,12 @@ impl TextFile {
             self.done.store(true, Ordering::Release);
             return false;
         }
-        self.look_for_old_letters(&buf);
+        // UTF-16'da parça sınırı çift baytta kalsın
+        let next = from + buf.len() as u64;
+        self.look_for_old_letters(&buf, next >= self.len);
         let mut found = Vec::new();
         match self.wide() {
+            None if self.cr => found.extend(memchr::memchr2_iter(b'\r', b'\n', &buf).map(|i| from + i as u64 + 1)),
             None => found.extend(memchr::memchr_iter(b'\n', &buf).map(|i| from + i as u64 + 1)),
             Some(le) => {
                 for i in memchr::memchr_iter(b'\n', &buf) {
@@ -209,8 +222,6 @@ impl TextFile {
                 }
             }
         }
-        // UTF-16'da parça sınırı çift baytta kalsın
-        let next = from + buf.len() as u64;
         self.starts.write().extend(found);
         self.scanned.store(next, Ordering::Release);
         if next >= self.len {
@@ -365,6 +376,30 @@ mod tests {
     }
 
     #[test]
+    fn lines_that_end_with_a_cr_alone_are_lines() {
+        let path = std::env::temp_dir().join(format!("rf-textload-cr-{}.txt", std::process::id()));
+        let lines = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let f = TextFile::open(&path).unwrap();
+            f.index_all();
+            (0..f.line_count()).map(|i| f.line(i).unwrap()).collect::<Vec<_>>()
+        };
+        // Excel for Mac's "CSV (Macintosh)" (#8587), in an old code page too
+        assert_eq!(lines(b"Name;City\rAna;Porto\rIvo;Split\r"), ["Name;City", "Ana;Porto", "Ivo;Split"]);
+        assert_eq!(lines(b"\xfe\xfd\xf0 a\rb"), ["şığ a", "b"]);
+        assert_eq!(lines(&b"0123456789\r".repeat(10_000)).len(), 10_000);
+        // the whole text has the same lines
+        assert_eq!(detect_and_decode(b"Name;City\rAna;Porto\r").0, "Name;City\nAna;Porto\n");
+        // a text with other line breaks keeps its CRs, also one whose first line break stands where the beginning ends
+        assert_eq!(lines(b"10%\r20%\r100%\r\ndone\n"), ["10%\r20%\r100%", "done"]);
+        assert_eq!(detect_and_decode(b"a\r\nb\r\n").0, "a\r\nb\r\n");
+        let long = [vec![b'x'; SNIFF - 1], b"\r\nb\r\n".to_vec()].concat();
+        assert_eq!(lines(&long).len(), 2);
+        assert!(detect_and_decode(&long).0.ends_with("x\r\nb\r\n"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn a_file_read_line_by_line_shows_old_letters_that_come_late() {
         let path = std::env::temp_dir().join(format!("rf-textload-late-{}.txt", std::process::id()));
         let read = |bytes: &[u8]| {
@@ -403,6 +438,56 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         // a UTF-8 text that was cut inside its last letter stays UTF-8
         assert_eq!(detect_and_decode(&"çay ve ş".as_bytes()[..9]).1, "UTF-8");
+    }
+
+    #[test]
+    fn a_first_old_letter_at_the_end_of_a_long_file_is_read() {
+        let path = std::env::temp_dir().join(format!("rf-textload-late-end-{}.txt", std::process::id()));
+        let read = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let f = TextFile::open_with_hint(&path, Some(b"tr")).unwrap();
+            f.index_all();
+            let last = f.line_count() - 1;
+            let line = f.line(last).unwrap();
+            assert_eq!(line, f.line_for_copy(last, 1000).unwrap().unwrap());
+            (line, f.encoding_name())
+        };
+        for count in [4000, 200_000] {
+            let prefix = b"2026-12-27 12:00 started\r\n".repeat(count);
+            for (end, expected) in [(&b"kitap ve ara\xe7"[..], "kitap ve araç"), (b"un caf\xe9", "un café")] {
+                let mut bytes = prefix.clone();
+                bytes.extend_from_slice(end);
+                let (line, encoding) = read(&bytes);
+                let (whole, whole_encoding) = detect_and_decode(&bytes);
+                assert_eq!(line, expected);
+                assert_eq!(whole.lines().last(), Some(expected));
+                assert_eq!(encoding, whole_encoding);
+                assert_ne!(encoding, "UTF-8");
+            }
+            let mut utf8 = prefix.clone();
+            utf8.extend_from_slice("kitap ve araç".as_bytes());
+            assert_eq!(read(&utf8), ("kitap ve araç".into(), "UTF-8"));
+            utf8.push(0xe7);
+            assert_eq!(read(&utf8), ("kitap ve araç�".into(), "UTF-8"));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_utf8_letter_split_at_an_indexing_chunk_stays_utf8() {
+        let path = std::env::temp_dir().join(format!("rf-textload-chunk-end-{}.txt", std::process::id()));
+        let row = b"2026-12-27 12:00 started\r\n";
+        let mut bytes = row.repeat((CHUNK - 1) / row.len());
+        let remaining = CHUNK - 1 - bytes.len();
+        bytes.extend(std::iter::repeat_n(b'x', remaining));
+        bytes.extend_from_slice("ç\n".as_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let f = TextFile::open(&path).unwrap();
+        f.index_all();
+        assert_eq!(f.encoding_name(), "UTF-8");
+        assert_eq!(f.line(f.line_count() - 1).unwrap(), "x".repeat(remaining) + "ç");
+        drop(f);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

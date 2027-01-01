@@ -466,7 +466,7 @@ terug als er iets misgaat, en bij het verwijderen wordt alles teruggezet.
   <kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>, de knop in het bedieningscentrum of `rustyfiles --snip`; de
   melding daarvan kan de tekst uit de afbeelding kopiëren, gelezen door de eigen OCR van Windows.
 - **HyperMouse** (standaard uit): de aanwijzer krijgt bewegingsonscherpte, en hij wordt groter
-  als je met de muis schudt.
+  als je met de muis schudt. De bewegingsonscherpte is geïnspireerd op een idee van [zox](https://github.com/Tcpzox).
 - **Helderheid voor elk scherm.** Windows heeft alleen een schuifregelaar voor het eigen scherm van een laptop; het
   bedieningscentrum van de Dock heeft er een voor elk scherm. Externe schermen worden ingesteld via DDC/CI, dat bijna elke
   desktopmonitor van de laatste vijftien jaar ondersteunt via DisplayPort, HDMI en DVI. Heeft een scherm geen

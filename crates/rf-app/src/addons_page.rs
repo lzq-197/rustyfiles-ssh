@@ -59,6 +59,8 @@ struct State {
     refresh_error: Option<String>,
     /// The search box over the add-ons (made by [`ensure_search`] too): the list is short today and will not stay so.
     addon_search: Option<Entity<InputState>>,
+    /// The add-on a link asked for, until the search box is set to it ([`show_card`]).
+    wanted: Option<String>,
     /// The search box over the themes (made by [`ensure_search`]: an input needs a window) and what it was last read as.
     theme_search: Option<Entity<InputState>>,
     theme_query: String,
@@ -84,6 +86,7 @@ struct State {
     /// Each screenshot once read, with its width over its height (`None`: it could not be read), by its address.
     shots: HashMap<String, Option<(Arc<RenderImage>, f32)>>,
     shot_loading: std::collections::HashSet<String>,
+    shot_strip: ShotStrip,
     /// Add-ons whose "Check for updates" is reading the list now, and those it found up to date.
     checking: std::collections::HashSet<String>,
     up_to_date: std::collections::HashSet<String>,
@@ -103,6 +106,22 @@ struct State {
     addon_first: std::collections::HashSet<String>,
     /// The words searched and the order chosen that [`Self::addon_first`] was taken for.
     addon_first_for: (String, AddonSort),
+}
+
+/// The open add-on's strip of screenshots: whose it is, how far it is scrolled, and how far it was at the last turn of the wheel.
+#[derive(Clone, Default)]
+struct ShotStrip {
+    of: String,
+    scroll: ScrollHandle,
+    seen: std::rc::Rc<std::cell::Cell<Pixels>>,
+}
+
+impl ShotStrip {
+    /// Whether the strip moved since the last call. The turn of the wheel that moved it is not the page's as well; one that did not
+    /// (the strip is at its end, or all its pictures fit) scrolls the page.
+    fn moved(&self, now: Pixels) -> bool {
+        self.seen.replace(now) != now
+    }
 }
 
 /// The order of the add-ons on the page: the list's own, or by a number of theirs (the user, 2026-12-19).
@@ -224,14 +243,7 @@ fn load_stats(list: &[AddonInfo], cx: &mut App) {
         }
         let got = cx
             .background_spawn(async move {
-                let mut all = kept;
-                let mut any = false;
-                for (id, source) in wanted {
-                    if let Ok(s) = addons::fetch_stats(&source) {
-                        all.insert(id, s);
-                        any = true;
-                    }
-                }
+                let (all, any) = addons::fetch_stats(&wanted, kept);
                 if any {
                     addons::keep_stats(&all);
                 }
@@ -264,8 +276,7 @@ fn stats_marks(p: &Palette, s: addons::Stats, full: bool) -> AnyElement {
 /// A choice in a row of choices (the themes' filter, the add-ons' order): a pill, tinted when it is the one chosen.
 fn chip(p: &Palette, id: &'static str, label: &str, on: bool) -> Stateful<Div> {
     let over = if on { p.accent.opacity(0.2) } else { p.pressed };
-    div()
-        .id(id)
+    rf_ui::a11y::radio(div().id(id), label.to_string(), on)
         .h(px(28.))
         .px_3()
         .flex()
@@ -305,9 +316,20 @@ impl ThemeFilter {
     }
 }
 
+/// A text as the store's search compares it: what every search box folds ([`rf_core::entry::fold_search`]), and also the
+/// curly apostrophes and "œ", so "d'ecran" and "oeil", as typed on a keyboard, find "d’écran" and "œil".
+fn store_fold(s: &str) -> String {
+    rf_core::entry::fold_search(s).replace(['‘', '’'], "'").replace('œ', "oe")
+}
+
+/// What the theme search looks in: the name and the author.
+fn theme_hay(t: &ThemeInfo) -> String {
+    store_fold(&format!("{} {}", t.name, t.author.as_deref().unwrap_or("")))
+}
+
 /// The indexes (into the list) of the themes that match the typed words (every word in the name or the author) and the filter.
 fn matching_themes(list: &[ThemeInfo], hay: &[String], query: &str, filter: ThemeFilter) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(rf_core::entry::fold_case).collect();
+    let words: Vec<String> = query.split_whitespace().map(store_fold).collect();
     (0..list.len())
         .filter(|&i| filter.admits(list[i].appearance.as_deref()) && hay.get(i).is_some_and(|h| words.iter().all(|w| h.contains(w.as_str()))))
         .collect()
@@ -340,13 +362,13 @@ fn start_theme_order(cx: &mut App) {
 /// about the add-on (`words_of`: its name, its maker, what it is and what it does, in the user's language and in the list's own).
 /// Nothing typed: all of them.
 fn matching_addons(list: &[AddonInfo], query: &str, words_of: impl Fn(&AddonInfo) -> String) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(rf_core::entry::fold_case).collect();
+    let words: Vec<String> = query.split_whitespace().map(store_fold).collect();
     if words.is_empty() {
         return (0..list.len()).collect();
     }
     (0..list.len())
         .filter(|&i| {
-            let hay = rf_core::entry::fold_case(&words_of(&list[i]));
+            let hay = store_fold(&words_of(&list[i]));
             words.iter().all(|w| hay.contains(w.as_str()))
         })
         .collect()
@@ -376,13 +398,31 @@ fn addon_words_for(info: &AddonInfo, lang: &str) -> String {
     text
 }
 
-/// The search boxes of the add-ons and of the themes, made on first need (called by the settings page, which has the window).
-pub fn ensure_search(window: &mut Window, cx: &mut App) {
+fn ensure_addon_search(window: &mut Window, cx: &mut App) {
     if state(cx).addon_search.is_none() {
         let e = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Eklenti ara")));
         // typing redraws the page (the box is not part of a view of its own)
         cx.observe(&e, |_, cx| cx.refresh_windows()).detach();
         state(cx).addon_search = Some(e);
+    }
+}
+
+/// The add-on a link on a web page names: its row open, and the list searched for it at the next draw (the box needs the window). An id
+/// that is not in the list finds nothing, as a word typed there would. It installs nothing.
+pub(crate) fn show_card(id: &str, cx: &mut App) {
+    let st = state(cx);
+    st.open = Some(id.to_string());
+    st.wanted = Some(id.to_string());
+    cx.refresh_windows();
+}
+
+/// The search boxes of the add-ons and of the themes, made on first need (called by the settings page, which has the window).
+pub fn ensure_search(window: &mut Window, cx: &mut App) {
+    ensure_addon_search(window, cx);
+    if let Some(id) = state(cx).wanted.take()
+        && let Some(search) = state(cx).addon_search.clone()
+    {
+        search.update(cx, |s, cx| s.set_value(id, window, cx));
     }
     if state(cx).theme_search.is_some() {
         return;
@@ -934,7 +974,8 @@ fn install(info: AddonInfo, update_only: bool, cx: &mut App) {
             }
             let st = cx.global_mut::<State>();
             st.busy.remove(&id);
-            if let Err(e) = got {
+            // (a cancelled one is no error to show)
+            if let Err(e) = got && e != addons::CANCELLED {
                 st.errors.insert(id, e);
             }
             cx.refresh_windows();
@@ -957,8 +998,7 @@ fn remove(id: String, cx: &mut App) {
         .as_ref()
         .and_then(|m| m.as_ref().ok())
         .and_then(|m| m.addons.iter().find(|a| a.id == id))
-        .and_then(|a| a.uninstall.clone())
-        .filter(|a| a.starts_with("--") && !a.contains(char::is_whitespace));
+        .and_then(|a| a.undo_argument(&addons::installed(&id)?.version));
     let task = cx.background_spawn({
         let id = id.clone();
         async move {
@@ -1581,8 +1621,8 @@ fn symbol(id: &str) -> L {
 /// the focus ring shows where it stands (the plain `button` has none).
 fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, primary: bool, run: impl Fn(&mut Window, &mut App) + 'static) -> AnyElement {
     let ring = p.text;
-    let base = div()
-        .id(id)
+    let label: SharedString = label.into();
+    let base = rf_ui::a11y::button(div().id(id), label.clone())
         .h(px(32.))
         .px_4()
         .flex()
@@ -1602,7 +1642,7 @@ fn action(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>,
     } else {
         base.bg(p.hover).border_color(p.border).hover(|s| s.bg(p.pressed))
     };
-    base.child(label.into()).on_click(move |_, window, cx| run(window, cx)).into_any_element()
+    base.child(label).on_click(move |_, window, cx| run(window, cx)).into_any_element()
 }
 
 /// The small pill of a card: who made it, "Installed", "Experimental".
@@ -1764,8 +1804,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     };
     let ring = p.text;
     // (the part that opens the row: the buttons at its end are beside it, not inside it, so a press on one does not open or close)
-    let head = h_flex()
-        .id(SharedString::from(format!("addon-row-{id}")))
+    let head = rf_ui::a11y::toggle_button(h_flex().id(SharedString::from(format!("addon-row-{id}"))), info.name.clone(), open)
         .flex_1()
         .min_w_0()
         .gap_3()
@@ -1873,8 +1912,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     if info.source.starts_with("https://") {
         let source = info.source.clone();
         meta = meta.child(
-            h_flex()
-                .id(SharedString::from(format!("addon-source-{id}")))
+            rf_ui::a11y::link(h_flex().id(SharedString::from(format!("addon-source-{id}"))), t!("Kaynak kodu"))
                 .gap_1()
                 .items_center()
                 .text_color(p.accent)
@@ -1998,8 +2036,7 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
                 Some((picture, ratio)) => {
                     let url = url.clone();
                     Some(
-                        frame
-                            .id(SharedString::from(format!("addon-shot-{id}-{n}")))
+                        rf_ui::a11y::link(frame.id(SharedString::from(format!("addon-shot-{id}-{n}"))), url.clone())
                             .w(px(SHOT_H * ratio))
                             .cursor_pointer()
                             .child(img(picture).size_full())
@@ -2013,9 +2050,29 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
         })
         .collect();
     if !shots.is_empty() {
+        let st = state(cx);
+        if st.shot_strip.of != info.id {
+            st.shot_strip = ShotStrip { of: info.id.clone(), ..Default::default() };
+        }
+        let strip = st.shot_strip.clone();
         body = body
             .child(part(t!("Ekran görüntüleri")))
-            .child(h_flex().id(SharedString::from(format!("addon-shots-{id}"))).w_full().gap_2().pb_1().overflow_x_scroll().children(shots));
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("addon-shots-{id}")))
+                    .w_full()
+                    .gap_2()
+                    .pb_1()
+                    .overflow_x_scroll()
+                    .track_scroll(&strip.scroll)
+                    // (the strip has scrolled by the time this is called; the page behind it scrolled along)
+                    .on_scroll(move |_, _, cx| {
+                        if strip.moved(strip.scroll.offset().x) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .children(shots),
+            );
     }
     // an add-on someone else makes: said plainly before it is installed (the list pins its file, but what is in it is its maker's)
     if info.maker() == addons::Maker::Community {
@@ -2140,7 +2197,7 @@ fn load_themes(cx: &mut App) {
             let st = cx.global_mut::<State>();
             st.themes_loading = false;
             st.theme_hay = match &got {
-                Ok(l) => l.themes.iter().map(|t| rf_core::entry::fold_case(&format!("{} {}", t.name, t.author.as_deref().unwrap_or("")))).collect(),
+                Ok(l) => l.themes.iter().map(theme_hay).collect(),
                 Err(_) => Vec::new(),
             };
             st.themes = Some(got);
@@ -2646,6 +2703,25 @@ mod tests {
         assert!(matching_addons(&list.addons, "不存在的词", words).is_empty());
     }
 
+    #[test]
+    fn the_store_search_finds_words_typed_without_accents_or_with_a_straight_apostrophe() {
+        let list: crate::addons::Manifest = serde_json::from_str(
+            r#"{"addons":[{"id":"demo","name":"Demo","version":"1.0.0","license":"MIT","source":"",
+            "locales":{"fr-FR":{"summary":"Capture d’écran, contrôle d’un côté où l’œil se pose"}}}]}"#,
+        )
+        .unwrap();
+        let words = |a: &crate::addons::AddonInfo| super::addon_words_for(a, "fr-FR");
+        for typed in ["écran", "ÉCRAN", "ecran", "d’écran", "d'ecran", "controle", "cote ou", "oeil", "œil"] {
+            assert_eq!(matching_addons(&list.addons, typed, words), vec![0], "{typed:?} should find it");
+        }
+        assert!(matching_addons(&list.addons, "ecrin", words).is_empty());
+        let themes = [theme("Éclipse d’été", "Chloé", None)];
+        let hay: Vec<String> = themes.iter().map(super::theme_hay).collect();
+        for typed in ["eclipse d'ete", "chloe", "Éclipse"] {
+            assert_eq!(matching_themes(&themes, &hay, typed, ThemeFilter::All), vec![0], "{typed:?} should find the theme");
+        }
+    }
+
     fn theme(name: &str, author: &str, appearance: Option<&str>) -> ThemeInfo {
         serde_json::from_value(json!({"id": name, "name": name, "author": author, "version": "1", "appearance": appearance,
                                        "file": {"url": "u", "sha256": "s"}}))
@@ -2699,6 +2775,16 @@ mod tests {
     }
 
     /// The list's pictures come from the disk while the kept copy is young enough; only a missing or an old one asks the web.
+    #[test]
+    fn a_turn_of_the_wheel_moves_the_screenshots_or_the_page_not_both() {
+        let strip = super::ShotStrip::default();
+        assert!(!strip.moved(gpui::px(0.)), "all pictures fit: the page scrolls");
+        assert!(strip.moved(gpui::px(-60.)));
+        assert!(strip.moved(gpui::px(-90.)), "the last bit up to the end");
+        assert!(!strip.moved(gpui::px(-90.)), "at the end: the page scrolls");
+        assert!(strip.moved(gpui::px(-30.)), "and back");
+    }
+
     #[test]
     fn a_kept_picture_is_used_until_it_is_old() {
         use std::time::Duration;

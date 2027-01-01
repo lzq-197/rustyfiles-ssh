@@ -125,23 +125,38 @@ pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, flags: u32) -> anyhow::R
     shell_copy_by(sources, dest_dir, move || new_op(flags))
 }
 
-/// Copies `sources` into `dest_dir` with the shell's engine and its own windows: a protected folder brings Windows' question for
-/// administrator rights. `false`: the user said no there, which needs no message of ours.
+/// Copies `sources` into `dest_dir` with the shell's engine: a protected folder brings Windows' question for administrator rights, and
+/// nothing else of Windows' is shown. `false`: the user said no there, which needs no message of ours. A folder that refuses an
+/// administrator too is an error.
 pub fn copy_asking(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
     needs_shell(Op::Copy)?;
     let (sources, dest_dir) = (sources.to_vec(), dest_dir.to_path_buf());
     engine(Op::Copy, move |life| {
-        let op = new_op(FOFX_SHOWELEVATIONPROMPT.0)?;
+        // (with its error windows on, the engine showed "access denied" for a folder of the Store's apps, and the Cancel there counted
+        // as the user's "No": nothing was made and nothing was said, issue 7547)
+        let op = new_op(FOFX_SHOWELEVATIONPROMPT.0 | FOF_NOERRORUI.0 as u32)?;
         let dest = item(&dest_dir)?;
         for s in &sources {
             unsafe { op.CopyItem(&item(s)?, &dest, PCWSTR::null(), None)? };
             life.beat();
         }
-        match perform_tracked(&op, quiet_tracker(), life) {
-            Err(e) if said_no(&e) => Ok(false),
-            r => r,
-        }
+        let tracker = quiet_tracker();
+        let done = perform_tracked(&op, tracker.clone(), life);
+        let failures: Vec<HRESULT> = tracker.failures.lock().unwrap().iter().map(|(h, _)| *h).collect();
+        asked_copy_end(done, &failures)
     })
+}
+
+/// How [`copy_asking`] ended, from the engine's answer and what it said for each item: a "No" is `false`, and an item it could not
+/// copy is an error even where the engine only calls the operation aborted. Pure.
+fn asked_copy_end(done: anyhow::Result<bool>, failures: &[HRESULT]) -> anyhow::Result<bool> {
+    if done.as_ref().is_err_and(said_no) || failures.iter().any(|h| declined(*h)) {
+        return Ok(false);
+    }
+    match failures.first() {
+        Some(h) if done.is_ok() => Err(windows::core::Error::from_hresult(*h).into()),
+        _ => done,
+    }
 }
 
 /// Whether the shell's engine ended because the user answered "Cancel" or "No" (ERROR_CANCELLED, COPYENGINE_E_USER_CANCELLED).
@@ -780,11 +795,18 @@ fn set_created(p: &Path, made: std::time::SystemTime) -> std::io::Result<()> {
     f.set_times(std::fs::FileTimes::new().set_created(made))
 }
 
+/// Whether Windows refused to make an item for want of administrator rights. In the root of the system drive it says so with a code of
+/// its own for a file, "a required privilege is not held by the client" (1314), and that was shown as an error where Explorer asks
+/// for the rights (issue 8494).
+fn wants_rights(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(windows::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD.0 as i32)
+}
+
 /// `name`, `name (2)`, … (the caller passes the name in the UI language) — returns the created path.
 pub fn new_folder(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
     let p = unique_name(dir, name.trim_end_matches(['.', ' ']), "");
     match std::fs::create_dir(exact(&p)) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, true)?,
+        Err(e) if wants_rights(&e) => new_item_by_shell(&p, true)?,
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => r?,
     }
@@ -802,7 +824,7 @@ pub fn new_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
 
 fn make_file(dir: &Path, p: PathBuf) -> anyhow::Result<PathBuf> {
     match std::fs::OpenOptions::new().write(true).create_new(true).open(exact(&p)) {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => new_item_by_shell(&p, false)?,
+        Err(e) if wants_rights(&e) => new_item_by_shell(&p, false)?,
         Err(e) if crate::protected::refused(dir, &e) => return Err(crate::protected::Blocked.into()),
         r => drop(r?),
     }
@@ -1257,17 +1279,29 @@ pub fn refuse_into_own_folder(sources: &[PathBuf], dest_dir: &Path) -> anyhow::R
 
 /// `transfer` with in-app progress (no shell progress window).
 pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    transfer_with_answer(kind, sources, dest_dir, tracker, false)
+}
+
+/// Set `replace` only for files the user already chose to replace. Windows can otherwise ask the same question again.
+pub(crate) fn transfer_with_answer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>, replace: bool) -> anyhow::Result<bool> {
     refuse_into_own_folder(sources, dest_dir)?;
     crate::fastcopy::make_again(dest_dir);
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
     if kind == Transfer::Move && same_dir {
         return Ok(true);
     }
+    transfer_through_engine(kind, sources, dest_dir, tracked_flags(same_dir, replace), tracker)
+}
+
+fn tracked_flags(same_dir: bool, replace: bool) -> u32 {
     let mut flags = FOF_ALLOWUNDO.0 as u32 | FOF_NOCONFIRMMKDIR.0 as u32 | FOFX_ADDUNDORECORD.0 | FOF_SILENT.0 as u32;
     if same_dir {
         flags |= FOF_RENAMEONCOLLISION.0 as u32;
+    } else if replace {
+        // The answer only covers these files. A web page's companion folder may have conflicts of its own.
+        flags |= FOF_NOCONFIRMATION.0 as u32 | windows::Win32::UI::Shell::FOF_NO_CONNECTED_ELEMENTS.0 as u32;
     }
-    transfer_through_engine(kind, sources, dest_dir, flags, tracker)
+    flags
 }
 
 /// `delete` with in-app progress. The app asks its own question before a permanent delete (Settings › "Confirm before deleting"),
@@ -1369,6 +1403,14 @@ pub(crate) mod probe {
 mod tests {
     use super::*;
     use windows_core::HRESULT;
+
+    /// Issue 8494: a new file in the root of the system drive.
+    #[test]
+    fn both_refusals_for_want_of_rights_ask_for_them() {
+        let e = std::io::Error::from_raw_os_error;
+        assert!(wants_rights(&e(5)) && wants_rights(&e(1314)));
+        assert!(!wants_rights(&e(80)) && !wants_rights(&e(112)), "a name that is taken and a full disk are not about rights");
+    }
 
     #[test]
     fn a_look_that_comes_true_late_is_waited_for_and_a_false_one_ends() {
@@ -1613,6 +1655,17 @@ mod tests {
         assert!(declined(COPYENGINE_E_USER_CANCELLED));
         assert!(!declined(HRESULT(0x80070020_u32 as i32))); // a sharing violation: another program has the item
         assert!(!declined(HRESULT(0x80070005_u32 as i32))); // access denied: the elevation prompt is for it
+    }
+
+    #[test]
+    fn only_confirmed_replacements_skip_the_windows_question() {
+        let confirm = FOF_NOCONFIRMATION.0 as u32;
+        let flags = tracked_flags(false, true);
+        assert_ne!(flags & confirm, 0);
+        assert_eq!(flags & FOF_NOERRORUI.0 as u32, 0, "Windows can still report an error");
+        assert_eq!(tracked_flags(false, false) & confirm, 0);
+        assert_eq!(tracked_flags(true, true) & confirm, 0);
+        assert_ne!(tracked_flags(true, true) & FOF_RENAMEONCOLLISION.0 as u32, 0);
     }
 
     #[test]
@@ -1965,6 +2018,23 @@ mod tests {
         });
         assert!(!d.join("tree").exists() && !d.join("lone.txt").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Issue 7547: a folder that takes no shortcut from an administrator either must end as an error, so that the desktop is offered.
+    #[test]
+    fn a_refused_copy_is_an_error_and_a_no_is_not() {
+        let denied = COPYENGINE_E_ACCESS_DENIED_DEST;
+        assert!(matches!(asked_copy_end(Ok(true), &[]), Ok(true)));
+        // the engine calls it "aborted", or done, and the item says why
+        for done in [false, true] {
+            let e = asked_copy_end(Ok(done), &[denied]).unwrap_err();
+            assert_eq!(e.downcast_ref::<windows::core::Error>().unwrap().code(), denied);
+        }
+        // the user's "No", from the call or from the item
+        let no = || anyhow::Error::from(windows::core::Error::from_hresult(ERROR_CANCELLED.to_hresult()));
+        assert!(matches!(asked_copy_end(Err(no()), &[denied]), Ok(false)));
+        assert!(matches!(asked_copy_end(Ok(false), &[COPYENGINE_E_USER_CANCELLED]), Ok(false)));
+        assert!(matches!(asked_copy_end(Ok(false), &[]), Ok(false)));
     }
 
     /// Issue 3622: what the QUIET pass of a delete (error windows off, no elevation flag: nothing is asked, no UAC) reports for an
